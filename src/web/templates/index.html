@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TradeSense v8.1 — Wealthsimple Predict &amp; Quant Sandbox</title>
+  <title>TradeSense v8.2 — Wealthsimple Predict &amp; Quant Sandbox</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- TradingView Lightweight Charts v4 -->
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
@@ -14,11 +14,11 @@
 
   <!-- Top Bar -->
   <header class="border-b border-slate-800/80 bg-slate-950/90 backdrop-blur sticky top-0 z-50">
-    <div class="max-w-[1720px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+    <div class="max-w-[1720px] mx-auto px-3 sm:px-6 min-h-[3.5rem] py-2 md:py-0 flex flex-wrap md:flex-nowrap items-center justify-between gap-2 sm:gap-4">
       
       <!-- Left: Brand + Market Clock -->
-      <div class="flex items-center gap-3 shrink-0">
-        <a href="/" class="flex items-center gap-2.5 group">
+      <div class="flex items-center gap-2 sm:gap-3 shrink-0">
+        <a href="/" class="flex items-center gap-2 group">
           <div class="h-8 w-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center shadow-sm group-hover:border-sky-500/60 transition">
             <img src="/static/img/favicon.svg" alt="TradeSense" class="w-5 h-5">
           </div>
@@ -30,8 +30,8 @@
         </div>
       </div>
 
-      <!-- Center-Left: Asset Search Combobox + Timeframe Pills -->
-      <div class="flex items-center gap-3 flex-1 max-w-xl">
+      <!-- Center-Left: Asset Search Combobox + Timeframe Pills (Visible on Terminal & Quant Lab tabs) -->
+      <div id="header-terminal-controls" class="hidden items-center gap-2 sm:gap-3 w-full md:w-auto md:flex-1 md:max-w-xl order-3 md:order-none">
         <div class="relative flex-1">
           <div class="flex items-center px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 focus-within:border-sky-500 transition">
             <svg class="w-4 h-4 text-slate-500 mr-2 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
@@ -60,30 +60,31 @@
       </div>
 
       <!-- Right: User Badge, Refresh, Switch Account -->
-      <div class="flex items-center gap-2.5 shrink-0">
+      <div class="flex items-center gap-1.5 sm:gap-2.5 shrink-0 ml-auto md:ml-0">
         <button
           type="button"
           onclick="refreshCurrentWorkspace()"
           id="btn-refresh-all"
-          class="p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white transition"
+          class="p-1.5 sm:p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-white transition"
           title="Refresh Data &amp; Forecast"
         >
           <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
         </button>
 
-        <div class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs">
-          <div id="user-badge-initials" class="w-5 h-5 rounded-full flex items-center justify-center font-bold text-[10px] text-slate-950" style="background-color: {{ profile.accent_color }};">
+        <div class="flex items-center gap-1.5 sm:gap-2 px-2 sm:px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs whitespace-nowrap">
+          <div id="user-badge-initials" class="w-5 h-5 rounded-full flex items-center justify-center font-bold text-[10px] text-slate-950 shrink-0" style="background-color: {{ profile.accent_color }};">
             {{ profile.avatar_initials }}
           </div>
           <span id="user-badge-name" class="font-semibold text-white">{{ profile.display_name }}</span>
           <span class="text-slate-600">·</span>
-          <span id="user-badge-equity" class="font-mono text-emerald-300 font-bold">$500.00 USD Predict</span>
+          <span id="user-badge-equity" class="font-mono text-emerald-300 font-bold">$500.00</span>
+          <span id="user-badge-equity-mode" class="hidden sm:inline font-mono text-emerald-300/80 text-[11px]">USD Predict</span>
         </div>
 
         <button
           type="button"
           onclick="logoutSession()"
-          class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-rose-400 text-xs font-medium transition"
+          class="px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-rose-400 text-xs font-medium transition whitespace-nowrap"
           title="Switch Profile / Sign Out"
         >
           Switch
@@ -873,7 +874,10 @@
               Auto-Pilot: ON
             </button>
           </div>
-          <div class="stat-value text-white font-mono mt-1" id="pred-sandbox-equity">$500.00</div>
+          <div class="stat-value text-white font-mono mt-1 flex items-center justify-between gap-2" >
+            <span id="pred-sandbox-equity">$500.00</span>
+            <a href="#pred-open-positions-card" id="pred-sandbox-open-pill" class="text-[10px] font-semibold px-2 py-0.5 rounded bg-sky-950/70 text-sky-300 border border-sky-800 hover:border-sky-500 transition">0 Open</a>
+          </div>
           <div class="stat-sub flex items-center justify-between text-[11px] font-mono">
             <span>Cash: <strong id="pred-sandbox-cash" class="text-slate-200">$500.00</strong> (<span id="pred-sandbox-ret" class="text-emerald-400">+0.0%</span>)</span>
             <button type="button" onclick="resetPredictSandbox()" class="text-slate-500 hover:text-rose-400 underline">Reset $500</button>
@@ -992,9 +996,9 @@
             </div>
 
             <!-- Orderbook Depth Skew -->
-            <div class="pt-2 border-t border-slate-800/80 flex items-center justify-between gap-4 text-[11px] font-mono">
+            <div class="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2 sm:gap-4 text-[11px] font-mono">
               <span>YES Bids: <strong id="pred-ob-yes" class="text-emerald-400">$0</strong></span>
-              <div class="flex-1 h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden flex">
+              <div class="flex-1 min-w-[90px] h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden flex">
                 <div id="pred-ob-yes-bar" class="bg-emerald-500/80 h-full" style="width: 50%"></div>
                 <div id="pred-ob-no-bar" class="bg-rose-500/80 h-full" style="width: 50%"></div>
               </div>
@@ -1024,8 +1028,12 @@
             </div>
 
             <div>
-              <div id="pred-ticket-outcome" class="text-sm font-bold text-white">—</div>
-              <div id="pred-ticket-ticker" class="text-[11px] font-mono text-slate-400 mt-0.5">—</div>
+              <div id="pred-ticket-event-title" class="text-[11px] font-semibold text-sky-300 truncate">—</div>
+              <div id="pred-ticket-outcome" class="text-sm font-bold text-white mt-0.5">—</div>
+              <div class="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-400 mt-0.5">
+                <span id="pred-ticket-ticker" class="truncate">—</span>
+                <span id="pred-ticket-close" class="text-amber-300/90 shrink-0">—</span>
+              </div>
             </div>
 
             <!-- AI Edge Reasoning -->
@@ -1060,8 +1068,8 @@
                 <button type="button" onclick="applyPredictKelly()" id="btn-pred-kelly" class="text-sky-400 hover:text-sky-300 font-mono font-semibold">Kelly ($5.00)</button>
               </div>
               <div class="grid grid-cols-5 gap-1">
-                <button type="button" class="pill-btn pred-stake-preset" onclick="setPredictStake(1)">$1</button>
-                <button type="button" class="pill-btn pred-stake-preset active" onclick="setPredictStake(5)">$5</button>
+                <button type="button" class="pill-btn pred-stake-preset active" onclick="setPredictStake(1)">$1</button>
+                <button type="button" class="pill-btn pred-stake-preset" onclick="setPredictStake(5)">$5</button>
                 <button type="button" class="pill-btn pred-stake-preset" onclick="setPredictStake(10)">$10</button>
                 <button type="button" class="pill-btn pred-stake-preset" onclick="setPredictStake(25)">$25</button>
                 <button type="button" class="pill-btn pred-stake-preset" onclick="setPredictStake(50)">$50</button>
@@ -1069,7 +1077,7 @@
               <input
                 type="number"
                 id="pred-stake-usd"
-                value="5"
+                value="1"
                 min="1"
                 max="500"
                 step="1"
@@ -1110,7 +1118,7 @@
                 onclick="submitPredictPaperBuy()"
                 class="w-full py-2.5 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold shadow transition"
               >
-                Paper Trade Virtual ($5 USD)
+                Paper Trade Virtual ($1 USD)
               </button>
               <div class="grid grid-cols-2 gap-2">
                 <button
@@ -1128,20 +1136,51 @@
                   Log Real WS Fill
                 </button>
               </div>
+              <p class="text-[10px] text-slate-400 leading-snug">
+                Wealthsimple has no public API (Moomoo Predict is US-only). Copy ticket &rarr; enter manually in WS app &rarr; Log Real WS Fill.
+              </p>
             </div>
           </div>
         </div>
 
       </div>
 
-      <!-- Row 3: Open Virtual Contracts, Settled History & Real WS Predict Fills -->
-      <div class="card p-4 space-y-3">
-        <div class="flex items-center justify-between pb-2 border-b border-slate-800">
-          <span class="font-bold text-xs text-white uppercase tracking-wider">Open Virtual Predict Positions (Live Mark-to-Market &amp; Early Exit)</span>
-          <span id="pred-open-count-badge" class="text-xs text-slate-400 font-mono">0 Open</span>
+      <!-- Live Autonomous Virtual Paper Bot Control & Activity Strip -->
+      <div class="card p-4 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"></span>
+            <span class="font-bold text-xs text-white uppercase tracking-wider">Autonomous Paper Sandbox Bot (60s Loop)</span>
+            <span id="pred-bot-slots-badge" class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">0 / 5 Auto-Pilot Events</span>
+            <span id="pred-bot-heartbeat" class="text-[10px] font-mono text-slate-400">Heartbeat: Waiting...</span>
+          </div>
+          <button
+            type="button"
+            id="btn-pred-run-cycle"
+            onclick="runPredictBotCycleNow()"
+            class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow transition shrink-0"
+          >
+            Run Paper Bot Now
+          </button>
         </div>
-        <div class="overflow-x-auto">
-          <table class="w-full text-left text-xs">
+        <div id="pred-bot-activity-list" class="space-y-1 max-h-28 overflow-y-auto text-[11px] font-mono text-slate-300">
+          <div class="text-slate-500">Paper bot runs every 60s marking live Kalshi bids and executing >= +4.0% EV virtual trades.</div>
+        </div>
+      </div>
+
+      <!-- Row 3: Open Virtual Contracts, Settled History & Real WS Predict Fills -->
+      <div id="pred-open-positions-card" class="card p-4 space-y-3">
+        <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+          <span class="font-bold text-xs text-white uppercase tracking-wider">Open Virtual Predict Positions (Live Mark-to-Market)</span>
+          <span id="pred-open-count-badge" class="text-xs text-slate-400 font-mono shrink-0">0 Open</span>
+        </div>
+        <!-- Mobile Stacked Cards (< md) -->
+        <div id="pred-open-pos-cards" class="md:hidden space-y-2.5">
+          <!-- Dynamically populated -->
+        </div>
+        <!-- Desktop Table (>= md) -->
+        <div class="hidden md:block overflow-x-auto">
+          <table class="w-full min-w-[680px] text-left text-xs">
             <thead>
               <tr class="border-b border-slate-800 text-[10px] text-slate-500 uppercase font-semibold">
                 <th class="py-2">Event / Outcome</th>
@@ -1167,7 +1206,7 @@
             <span class="font-bold text-xs text-white uppercase tracking-wider">Settled &amp; Exited Predict Ledger (Brier Proof-of-Edge)</span>
           </div>
           <div class="overflow-x-auto max-h-64 overflow-y-auto">
-            <table class="w-full text-left text-xs">
+            <table class="w-full min-w-[520px] text-left text-xs">
               <thead>
                 <tr class="border-b border-slate-800 text-[10px] text-slate-500 uppercase font-semibold">
                   <th class="py-2">Contract</th>
@@ -1190,7 +1229,7 @@
             <span class="font-bold text-xs text-white uppercase tracking-wider">Real Wealthsimple Predict Fills</span>
           </div>
           <div class="overflow-x-auto max-h-64 overflow-y-auto">
-            <table class="w-full text-left text-xs">
+            <table class="w-full min-w-[520px] text-left text-xs">
               <thead>
                 <tr class="border-b border-slate-800 text-[10px] text-slate-500 uppercase font-semibold">
                   <th class="py-2">TX ID</th>
@@ -1215,8 +1254,8 @@
 
   <!-- Footer -->
   <footer class="border-t border-slate-800/80 bg-slate-950 py-3 text-center text-xs text-slate-500">
-    <div class="max-w-[1720px] mx-auto px-4 flex items-center justify-between">
-      <span>TradeSense v8.1 · WS Predict &amp; Denoised USD Quant Sandbox (Simulation Only)</span>
+    <div class="max-w-[1720px] mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-1">
+      <span>TradeSense v8.2 · WS Predict &amp; Denoised USD Quant Sandbox (Simulation Only)</span>
       <span class="text-[11px]">Single Permanent Gateway · No Real Wealthsimple API Connection</span>
     </div>
   </footer>

@@ -13,7 +13,9 @@ Fills the missing Practice Account gap on Wealthsimple Predict:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import deque
 import datetime
+import threading
 from typing import Any, Dict, List, Optional
 
 from src.data.database import DatabaseManager, db_manager
@@ -72,6 +74,41 @@ class PredictionBotEngine:
     ):
         self.db = db or db_manager
         self.adapter = adapter or PaperKalshiAdapter()
+        self._state_lock = threading.Lock()
+        self._activity_log: deque = deque(maxlen=40)
+        self._last_cycle_iso: Optional[str] = None
+        self._cycles_completed: int = 0
+        self._last_cycle_summary: Dict[str, Any] = {}
+
+    def _record_activity(self, user_id: str, action: str, message: str) -> None:
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        with self._state_lock:
+            self._activity_log.append({
+                "ts": ts,
+                "user_id": str(user_id).lower().strip(),
+                "action": action,
+                "message": message,
+            })
+
+    def get_bot_status(self, user_id: Optional[str] = None) -> Dict[str, Any]:
+        uid = str(user_id).lower().strip() if user_id else None
+        with self._state_lock:
+            items = list(self._activity_log)
+            last_iso = self._last_cycle_iso
+            cycles = self._cycles_completed
+            last_sum = dict(self._last_cycle_summary)
+        if uid:
+            filtered = [x for x in items if x["user_id"] in (uid, "system")]
+        else:
+            filtered = items
+        filtered.reverse()
+        return {
+            "last_cycle_ts": last_iso,
+            "cycles_completed": cycles,
+            "interval_seconds": 60,
+            "last_cycle_summary": last_sum,
+            "recent_activity": filtered[:12],
+        }
 
     @staticmethod
     def _live_fx() -> float:
@@ -151,6 +188,7 @@ class PredictionBotEngine:
             f"@ {entry_price * 100.0:.1f}c (${stake:.2f} USD + ${fee_usd:.2f} fee)"
         )
         logger.info("[%s] PREDICT_BUY: %s", uid, msg)
+        self._record_activity(uid, "PAPER_BUY", msg)
         return {
             "status": "SUCCESS",
             "message": msg,
@@ -255,6 +293,7 @@ class PredictionBotEngine:
             f"-> Net PnL: ${net_pnl_usd:+,.2f} USD ({roi_pct:+.1f}%)"
         )
         logger.info("[%s] PREDICT_CLOSE: %s", uid, msg)
+        self._record_activity(uid, exit_reason, msg)
         return {
             "status": "SUCCESS",
             "message": msg,
@@ -264,15 +303,18 @@ class PredictionBotEngine:
             "cash_usd": new_cash,
         }
 
-    def run_prediction_cycle(self) -> None:
+    def run_prediction_cycle(self) -> Dict[str, Any]:
         """
-        Called every 60s by FastAPI background runner:
+        Called every 60s by FastAPI background runner (or manually via /api/predictions/run-cycle):
           1. Mark open Predict positions to live Kalshi bids & auto-settle resolved contracts
           2. For accounts with auto_pilot=1, execute at most 1 micro $5 paper trade
              per cycle when Net EV >= +4.0% on a liquid WS-eligible event not yet held
         """
         profiles = profile_manager.list_profiles()
         scan_cache: Optional[Dict[str, Any]] = None
+        marked_positions = 0
+        settled_count = 0
+        auto_buys = 0
 
         for prof in profiles:
             uid = prof.profile_id
@@ -286,13 +328,22 @@ class PredictionBotEngine:
                 if not mkt:
                     continue
                 if mkt.status == "settled" and mkt.result in ("yes", "no"):
-                    self.execute_paper_close(uid, p["id"], exit_reason="SETTLED_AUTO", settled_result=mkt.result, market_override=mkt)
+                    res_close = self.execute_paper_close(
+                        uid,
+                        p["id"],
+                        exit_reason="SETTLED_AUTO",
+                        settled_result=mkt.result,
+                        market_override=mkt,
+                    )
+                    if res_close.get("status") == "SUCCESS":
+                        settled_count += 1
                 else:
                     mark = mkt.yes_bid if p["side"] == "YES" else mkt.no_bid
                     if mark <= 0:
                         mark = mkt.mid_prob if p["side"] == "YES" else (1.0 - mkt.mid_prob)
                     if mark > 0:
                         self.db.update_prediction_position_price(p["id"], round(mark, 4))
+                        marked_positions += 1
 
             # Optional Autonomous $5 Auto-Pilot for high-EV opportunities (>= +4.0%)
             if int(acct.get("auto_pilot", 1)) == 1:
@@ -324,8 +375,31 @@ class PredictionBotEngine:
                                     ai_fair_prob=opp["ai_fair_prob"],
                                 )
                                 if res.get("status") == "SUCCESS":
+                                    auto_buys += 1
                                     logger.info("[%s] Auto-Pilot placed virtual prediction trade: %s", uid, res["message"])
+                                    self._record_activity(uid, "AUTO_PILOT_BUY", res["message"])
                                 break
+
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        with self._state_lock:
+            self._cycles_completed += 1
+            cycles_done = self._cycles_completed
+            self._last_cycle_iso = now_iso
+            summary = {
+                "timestamp": now_iso,
+                "marked_positions": marked_positions,
+                "settled_count": settled_count,
+                "auto_buys": auto_buys,
+                "cycles_completed": cycles_done,
+            }
+            self._last_cycle_summary = summary
+
+        self._record_activity(
+            "system",
+            "CYCLE",
+            f"Cycle #{cycles_done}: marked {marked_positions} open, settled {settled_count}, auto-buys {auto_buys}.",
+        )
+        return summary
 
     def get_portfolio_summary(self, user_id: str) -> Dict[str, Any]:
         uid = str(user_id).lower().strip()
@@ -381,6 +455,7 @@ class PredictionBotEngine:
                 "net_return_pct": round(net_ret, 2),
                 "auto_pilot": bool(acct.get("auto_pilot", 1)),
                 "max_stake_usd": float(acct.get("max_stake_usd", 5.0)),
+                "max_open_events": int(acct.get("max_open_events", 5)),
                 "fx_usd_cad": round(fx, 4),
             },
             "calibration": {
@@ -394,6 +469,7 @@ class PredictionBotEngine:
             "open_positions": open_views,
             "settled_trades": trades,
             "real_fills": real_fills,
+            "bot_status": self.get_bot_status(uid),
         }
 
     def get_predict_leaderboard(self) -> List[Dict[str, Any]]:

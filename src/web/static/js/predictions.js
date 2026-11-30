@@ -438,8 +438,15 @@ async function loadEventDetail(eventTicker, marketTicker = null) {
 
     // Update Execution Ticket
     if (sel) {
+      const evTitleEl = document.getElementById('pred-ticket-event-title');
+      if (evTitleEl) evTitleEl.innerText = `${sel.event_title || ev.title || ''}`;
       document.getElementById('pred-ticket-outcome').innerText = `${sel.outcome_label}`;
       document.getElementById('pred-ticket-ticker').innerText = `${sel.market_ticker}`;
+      const closeEl = document.getElementById('pred-ticket-close');
+      if (closeEl) {
+        const dtStr = sel.close_time ? new Date(sel.close_time).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : 'TBD';
+        closeEl.innerText = `Closes ${dtStr} (${sel.days_to_close}d)`;
+      }
       document.getElementById('pred-btn-yes-c').innerText = `${sel.yes_cents.toFixed(1)}c`;
       document.getElementById('pred-btn-no-c').innerText = `${sel.no_cents.toFixed(1)}c`;
 
@@ -482,7 +489,7 @@ function selectPredictSide(side) {
 
 function setPredictStake(val) {
   const inp = document.getElementById('pred-stake-usd');
-  if (inp) inp.value = Math.max(1, Number(val) || 5);
+  if (inp) inp.value = Math.max(1, Number(val) || 1);
   document.querySelectorAll('.pred-stake-preset').forEach(b => {
     b.classList.toggle('active', b.innerText === `$${inp.value}`);
   });
@@ -492,12 +499,12 @@ function setPredictStake(val) {
 function applyPredictKelly() {
   const rec = (predSelectedMarket && predSelectedMarket.recommended_stake_usd > 0)
     ? predSelectedMarket.recommended_stake_usd
-    : 5.0;
+    : 1.0;
   setPredictStake(Math.max(1, Math.round(rec * 100) / 100));
 }
 
 function recalcPredictTicket() {
-  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '5') || 5);
+  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '1') || 1);
   const btnBuy = document.getElementById('btn-pred-paper-buy');
   if (btnBuy) btnBuy.innerText = `Paper Trade Virtual ($${stake.toFixed(0)} USD)`;
 
@@ -532,7 +539,7 @@ function recalcPredictTicket() {
 
 async function submitPredictPaperBuy() {
   if (!predSelectedMarket) return showToast('Select a prediction market first');
-  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '5') || 5);
+  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '1') || 1);
   try {
     const resp = await fetch('/api/predictions/paper-buy', {
       method: 'POST',
@@ -613,20 +620,31 @@ async function resetPredictSandbox() {
 
 function copyPredictTicket() {
   if (!predSelectedMarket) return showToast('Select a market first');
-  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '5') || 5);
+  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '1') || 1);
+  const price = predSelectedSide === 'YES' ? (predSelectedMarket.yes_ask || 0.5) : (predSelectedMarket.no_ask || 0.5);
+  const p = Math.min(Math.max(price, 0.01), 0.99);
   const priceCents = predSelectedSide === 'YES' ? predSelectedMarket.yes_cents : predSelectedMarket.no_cents;
+  const contracts = stake / p;
+  const fee = predCalcFeeUsd(contracts, p);
+  const totalCost = stake + fee;
+  const netProfit = contracts - totalCost;
+  const fairSide = predSelectedSide === 'YES' ? (predSelectedMarket.ai_fair_prob || 0.5) : (1.0 - (predSelectedMarket.ai_fair_prob || 0.5));
+  const netEvPct = totalCost > 0 ? ((fairSide * contracts - totalCost) / totalCost) * 100.0 : 0;
+  const dtStr = predSelectedMarket.close_time ? new Date(predSelectedMarket.close_time).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'TBD';
+
   const text = [
-    'Wealthsimple Predict Order Ticket',
-    `Event: ${predSelectedMarket.event_title}`,
-    `Outcome: ${predSelectedMarket.outcome_label}`,
-    `Action: BUY ${predSelectedSide} @ ${priceCents.toFixed(1)}c`,
-    `Stake: $${stake.toFixed(2)} USD`,
-    `AI Fair Prob: ${predSelectedMarket.ai_fair_pct.toFixed(1)}% (Mkt ${predSelectedMarket.market_prob_pct.toFixed(1)}%)`,
-    `Net EV after fee: ${predSelectedMarket.best_ev_pct >= 0 ? '+' : ''}${predSelectedMarket.best_ev_pct.toFixed(2)}%`,
+    'TradeSense · Wealthsimple Predict Ticket',
+    `Search in WS Predict: "${predSelectedMarket.event_title}"`,
+    `Outcome: ${predSelectedMarket.outcome_label} (${predSelectedMarket.market_ticker})`,
+    `Resolves: ${dtStr} (${predSelectedMarket.days_to_close}d)`,
+    `Order: BUY ${predSelectedSide} @ ${priceCents.toFixed(1)}c`,
+    `Stake: $${stake.toFixed(2)} USD (~$${(totalCost * predCurrentFx).toFixed(2)} CAD w/ $${fee.toFixed(2)} Kalshi fee)`,
+    `Max Profit if Right: +$${netProfit.toFixed(2)} USD`,
+    `AI Fair Prob: ${(fairSide * 100).toFixed(1)}% | Net EV: ${netEvPct >= 0 ? '+' : ''}${netEvPct.toFixed(2)}%`,
   ].join('\n');
 
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(() => showToast('Copied ticket for Wealthsimple Predict app!'));
+    navigator.clipboard.writeText(text).then(() => showToast('Copied WS Predict ticket — ready to paste into WS app or WhatsApp!'));
   } else {
     showToast('Ready for Wealthsimple Predict entry');
   }
@@ -634,7 +652,7 @@ function copyPredictTicket() {
 
 async function submitRealPredictFill() {
   if (!predSelectedMarket) return showToast('Select a contract first');
-  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '5') || 5);
+  const stake = Math.max(1.0, parseFloat(document.getElementById('pred-stake-usd')?.value || '1') || 1);
   const price = predSelectedSide === 'YES' ? (predSelectedMarket.yes_ask || 0.5) : (predSelectedMarket.no_ask || 0.5);
   try {
     const resp = await fetch('/api/predictions/real-log', {
@@ -661,6 +679,63 @@ async function submitRealPredictFill() {
   }
 }
 
+function renderBotStatusUI(botStatus, acct, openCount) {
+  const slotsEl = document.getElementById('pred-bot-slots-badge');
+  const maxEvents = Number((acct && acct.max_open_events) || 5);
+  if (slotsEl) {
+    slotsEl.innerText = `${openCount} Open (${maxEvents} Auto-Pilot Max)`;
+  }
+
+  const hbEl = document.getElementById('pred-bot-heartbeat');
+  const bs = botStatus || {};
+  if (hbEl) {
+    if (bs.last_cycle_ts) {
+      const t = new Date(bs.last_cycle_ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      hbEl.innerText = `Heartbeat: ${t} · Cycle #${bs.cycles_completed || 0}`;
+    } else {
+      hbEl.innerText = 'Heartbeat: Running 60s Loop';
+    }
+  }
+
+  const actEl = document.getElementById('pred-bot-activity-list');
+  if (actEl) {
+    const acts = bs.recent_activity || [];
+    if (!acts.length) {
+      actEl.innerHTML = '<div class="text-slate-500">Paper bot runs every 60s marking live Kalshi bids and executing >= +4.0% EV virtual trades.</div>';
+    } else {
+      actEl.innerHTML = acts.slice(0, 6).map(a => {
+        const t = a.ts ? new Date(a.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+        const tagCls = a.action && a.action.includes('BUY')
+          ? 'text-emerald-400'
+          : (a.action && a.action.includes('CLOSE') || a.action === 'SETTLED_AUTO' || a.action === 'EARLY_EXIT' ? 'text-sky-400' : 'text-slate-400');
+        return `<div class="flex items-start gap-2 leading-snug"><span class="text-slate-500 shrink-0">${escHtml(t)}</span><span class="${tagCls} font-semibold shrink-0">[${escHtml(a.action)}]</span><span class="text-slate-300 break-words">${escHtml(a.message)}</span></div>`;
+      }).join('');
+    }
+  }
+}
+
+async function runPredictBotCycleNow() {
+  const btn = document.getElementById('btn-pred-run-cycle');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerText = 'Running Cycle...';
+  }
+  try {
+    const resp = await fetch('/api/predictions/run-cycle', { method: 'POST' });
+    const res = await resp.json();
+    const cyc = res.cycle || {};
+    showToast(`Paper Bot Cycle #${cyc.cycles_completed || 1}: marked ${cyc.marked_positions || 0}, auto-buys ${cyc.auto_buys || 0}`);
+    await loadPredictionPortfolio();
+  } catch (err) {
+    showToast('Failed to run Paper Bot cycle');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerText = 'Run Paper Bot Now';
+    }
+  }
+}
+
 async function loadPredictionPortfolio() {
   try {
     const resp = await fetch('/api/predictions/portfolio');
@@ -675,8 +750,10 @@ async function loadPredictionPortfolio() {
     document.getElementById('pred-sandbox-cash').innerText = `$${Number(acct.cash_usd || 500).toFixed(2)}`;
     const activeTab = document.querySelector('.tab-btn.active');
     const hdrEq = document.getElementById('user-badge-equity');
+    const hdrMode = document.getElementById('user-badge-equity-mode');
     if (hdrEq && activeTab && activeTab.dataset.tab === 'predictions') {
-      hdrEq.innerText = `$${Number(acct.total_equity_usd || 500).toFixed(2)} USD Predict`;
+      hdrEq.innerText = `$${Number(acct.total_equity_usd || 500).toFixed(2)}`;
+      if (hdrMode) hdrMode.innerText = 'USD Predict';
     }
     const retPct = Number(acct.net_return_pct || 0);
     const retEl = document.getElementById('pred-sandbox-ret');
@@ -692,18 +769,31 @@ async function loadPredictionPortfolio() {
     document.getElementById('pred-win-rate').innerText = `${Number(cal.win_rate_pct || 0).toFixed(1)}%`;
     document.getElementById('pred-settled-count').innerText = `${cal.total_trades || 0} Exits (${cal.settled_count || 0} Resolved)`;
 
-    // Open Positions Table
+    // Open Positions Table & Mobile Stacked Cards
     const openPos = data.open_positions || [];
     document.getElementById('pred-open-count-badge').innerText = `${openPos.length} Open`;
+    const openPill = document.getElementById('pred-sandbox-open-pill');
+    if (openPill) openPill.innerText = `${openPos.length} Open`;
+    renderBotStatusUI(data.bot_status, acct, openPos.length);
+
     const openBody = document.getElementById('pred-open-pos-body');
+    const openCards = document.getElementById('pred-open-pos-cards');
     openBody.innerHTML = '';
+    if (openCards) openCards.innerHTML = '';
+
     if (!openPos.length) {
       openBody.innerHTML = '<tr><td colspan="8" class="py-4 text-center text-slate-500">No open prediction contracts yet. Place a $1–$50 virtual bet above!</td></tr>';
+      if (openCards) {
+        openCards.innerHTML = '<div class="p-3 rounded-lg bg-slate-950 border border-slate-800 text-center text-xs text-slate-500">No open prediction contracts yet. Place a $1–$50 virtual bet above!</div>';
+      }
     } else {
       openPos.forEach(p => {
         const tr = document.createElement('tr');
         const pnl = Number(p.unrealized_pnl_usd || 0);
         const sideCls = p.side === 'YES' ? 'text-emerald-400' : 'text-rose-400';
+        const pnlCls = pnl >= 0 ? 'text-emerald-400' : 'text-rose-400';
+        const pnlTxt = `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} (${Number(p.unrealized_pnl_pct || 0).toFixed(1)}%)`;
+
         tr.innerHTML = `
           <td class="py-2">
             <span class="font-bold text-white block font-sans">${escHtml(p.outcome_label)}</span>
@@ -714,12 +804,33 @@ async function loadPredictionPortfolio() {
           <td class="py-2 text-right text-slate-300">${(p.entry_price_usd * 100).toFixed(1)}c</td>
           <td class="py-2 text-right text-white font-bold">${(p.current_price_usd * 100).toFixed(1)}c</td>
           <td class="py-2 text-right text-slate-300">$${Number(p.stake_usd).toFixed(2)}</td>
-          <td class="py-2 text-right font-bold ${pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)} (${p.unrealized_pnl_pct.toFixed(1)}%)</td>
+          <td class="py-2 text-right font-bold ${pnlCls}">${pnlTxt}</td>
           <td class="py-2 text-center">
             <button onclick="closePredictPaperPos(${p.id})" class="px-2 py-0.5 rounded bg-rose-950 hover:bg-rose-900 border border-rose-800 text-rose-300 text-xs">Early Exit</button>
           </td>
         `;
         openBody.appendChild(tr);
+
+        if (openCards) {
+          const card = document.createElement('div');
+          card.className = 'p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2 text-xs';
+          card.innerHTML = `
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-bold text-white truncate">${escHtml(p.outcome_label)}</div>
+                <div class="text-[11px] text-slate-400 truncate">${escHtml(p.event_title)}</div>
+              </div>
+              <span class="px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${p.side === 'YES' ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-rose-950 text-rose-300 border border-rose-800'}">${p.side}</span>
+            </div>
+            <div class="grid grid-cols-3 gap-2 font-mono text-[11px] pt-1 border-t border-slate-800/80">
+              <div><span class="text-slate-500 block font-sans">Entry &rarr; Bid</span><span class="text-slate-200">${(p.entry_price_usd * 100).toFixed(1)}c &rarr; <strong>${(p.current_price_usd * 100).toFixed(1)}c</strong></span></div>
+              <div><span class="text-slate-500 block font-sans">Stake (${Number(p.contracts).toFixed(1)}x)</span><span class="text-slate-200">$${Number(p.stake_usd).toFixed(2)}</span></div>
+              <div class="text-right"><span class="text-slate-500 block font-sans">Unrealized</span><span class="font-bold ${pnlCls}">${pnlTxt}</span></div>
+            </div>
+            <button onclick="closePredictPaperPos(${p.id})" class="w-full py-1.5 rounded bg-rose-950 hover:bg-rose-900 border border-rose-800 text-rose-300 text-xs font-semibold">Early Exit at Live Bid</button>
+          `;
+          openCards.appendChild(card);
+        }
       });
     }
 

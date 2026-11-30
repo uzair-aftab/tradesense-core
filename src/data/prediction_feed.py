@@ -14,6 +14,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import math
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -595,21 +596,36 @@ class KalshiPredictionFeed:
 
         yes_depth_usd = round(sum(x["notional_usd"] for x in yes_bids), 2)
         no_depth_usd = round(sum(x["notional_usd"] for x in no_bids), 2)
-        yes_qty = sum(x["qty"] for x in yes_bids)
-        no_qty = sum(x["qty"] for x in no_bids)
-        # Contract-quantity imbalance removes price-asymmetry bias on low/high probability contracts
-        imbalance = (yes_qty - no_qty) / max(yes_qty + no_qty, 1.0)
 
         best_yes_bid = yes_bids[0]["price"] if yes_bids else 0.0
         best_no_bid = no_bids[0]["price"] if no_bids else 0.0
         best_yes_ask = round(1.0 - best_no_bid, 4) if best_no_bid > 0 else 0.0
         spread_cents = round((best_yes_ask - best_yes_bid) * 100.0, 2) if (best_yes_bid > 0 and best_yes_ask > best_yes_bid) else 0.0
 
+        # Near-touch distance-decayed quantity imbalance within 6c of each side's best bid
+        # Prevents deep 1c-5c lottery bids from distorting low-probability contracts
+        near_yes_qty = 0.0
+        for x in yes_bids:
+            dist = max(0.0, best_yes_bid - x["price"])
+            if dist <= 0.06:
+                near_yes_qty += x["qty"] * math.exp(-dist / 0.03)
+
+        near_no_qty = 0.0
+        for x in no_bids:
+            dist = max(0.0, best_no_bid - x["price"])
+            if dist <= 0.06:
+                near_no_qty += x["qty"] * math.exp(-dist / 0.03)
+
+        total_near_qty = near_yes_qty + near_no_qty
+        imbalance = ((near_yes_qty - near_no_qty) / max(total_near_qty, 1.0)) if total_near_qty > 0.0 else 0.0
+
         return {
             "yes_bids": yes_bids,
             "no_bids": no_bids,
             "yes_depth_usd": yes_depth_usd,
             "no_depth_usd": no_depth_usd,
+            "near_touch_yes_qty": round(near_yes_qty, 2),
+            "near_touch_no_qty": round(near_no_qty, 2),
             "imbalance_ratio": round(max(-1.0, min(1.0, imbalance)), 4),
             "best_yes_bid": best_yes_bid,
             "best_yes_ask": best_yes_ask,

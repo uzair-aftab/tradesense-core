@@ -251,9 +251,9 @@ class EventProbabilityModel:
         ob_imb = float((orderbook or {}).get("imbalance_ratio", 0.0))
         dL_flow = float(np.clip(0.08 * ob_imb, -0.10, 0.10))
 
-        # Combine into Bayesian posterior probability
-        q_yes = min(max(_sigmoid(L0 + dL_nlp + dL_quant + dL_flow), 0.01), 0.99)
-        q_no = 1.0 - q_yes
+        # Combine into Bayesian posterior probability (round before economics so backend & JS UI match to 0.01%)
+        q_yes = round(min(max(_sigmoid(L0 + dL_nlp + dL_quant + dL_flow), 0.01), 0.99), 4)
+        q_no = round(1.0 - q_yes, 4)
 
         # Evaluate YES and NO economics after exact Kalshi taker fees (benchmark on $5 micro stake)
         yes_ask = market.yes_ask
@@ -309,9 +309,9 @@ class EventProbabilityModel:
         if anchor_source:
             reasons.append(f"{anchor_source} (log-odds {dL_quant:+.2f}).")
         if abs(ob_imb) >= 0.05:
-            reasons.append(f"Orderbook liquidity imbalance {ob_imb:+.2f} towards {'YES' if ob_imb > 0 else 'NO'} bids.")
+            reasons.append(f"Near-touch orderbook skew {ob_imb:+.2f} towards {'YES' if ob_imb > 0 else 'NO'} bids.")
         if best_side != "PASS":
-            reasons.append(f"Actionable {best_side} @ {entry_price * 100.0:.1f}c yields {best_ev_pct:+.2f}% Net EV after Kalshi fee (${best_econ['fee_usd']:.2f}); Quarter-Kelly: ${kelly_stake:.2f} USD.")
+            reasons.append(f"Actionable {best_side} @ {entry_price * 100.0:.1f}c yields {best_ev_pct:+.2f}% Net EV ($5 ref, fee ${best_econ['fee_usd']:.2f}); Quarter-Kelly: ${kelly_stake:.2f} USD.")
         else:
             reasons.append(f"Wait / No edge: spread & taker fee absorb implied alpha (best Net EV {best_ev_pct:+.2f}%).")
 

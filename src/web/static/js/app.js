@@ -324,7 +324,9 @@ function renderWorkspace(d) {
   // User Equity Stat
   const activeTabBtn = document.querySelector('.tab-btn.active');
   if (!activeTabBtn || activeTabBtn.dataset.tab !== 'predictions') {
-    document.getElementById('user-badge-equity').innerText = '$' + formatNumber(bot.total_equity_cad) + ' USD Swing';
+    document.getElementById('user-badge-equity').innerText = '$' + formatNumber(bot.total_equity_cad);
+    const modeEl = document.getElementById('user-badge-equity-mode');
+    if (modeEl) modeEl.innerText = 'USD Swing';
   }
   document.getElementById('stat-equity-cad').innerText = '$' + formatNumber(bot.total_equity_cad) + ' USD';
   document.getElementById('stat-cash-cad').innerText = '$' + formatNumber(bot.virtual_cash_cad);
@@ -1026,6 +1028,14 @@ async function logoutSession() {
   window.location.replace('/login');
 }
 
+function updateHeaderControlsVisibility(tabName) {
+  const hdrControls = document.getElementById('header-terminal-controls');
+  if (!hdrControls) return;
+  const showControls = tabName === 'terminal' || tabName === 'model-lab';
+  hdrControls.classList.toggle('hidden', !showControls);
+  hdrControls.classList.toggle('flex', showControls);
+}
+
 function switchTab(tabName) {
   document.querySelectorAll('.tab-btn').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.tab === tabName);
@@ -1033,6 +1043,7 @@ function switchTab(tabName) {
   document.querySelectorAll('.tab-pane').forEach(pane => {
     pane.classList.toggle('hidden', pane.id !== `tab-${tabName}`);
   });
+  updateHeaderControlsVisibility(tabName);
 
   if (tabName === 'model-lab') {
     runAlphaScanner(false);
@@ -1185,6 +1196,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Initial Load: WS Predict Tab 1 First
+  updateHeaderControlsVisibility('predictions');
   if (typeof window.initPredictionsTab === 'function') {
     window.initPredictionsTab();
   } else {

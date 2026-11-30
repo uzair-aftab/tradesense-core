@@ -359,3 +359,124 @@ def test_usd_default_and_regime_skill_gating():
         assert "denoising_audit" in ws
         assert "regime" in ws
         assert "direction_reason" in ws["consensus"]
+
+
+def test_unemployment_finbert_polarity_regression():
+    """Verify strong labor / falling jobless claims pushes Unemployment Above X% DOWN (NO), not UP."""
+    pol_strong_above = finbert_engine.score_macro_polarity(
+        ["US Jobless Claims Slip to 213,000 as Labor Market Holds Steady"],
+        domain="GROWTH_JOBS",
+        outcome_hint="US Unemployment Rate Above 4.2%",
+    )
+    assert pol_strong_above["directional_shift_score"] < -0.25, (
+        f"Falling jobless claims must push Unemployment Above 4.2% negative (NO), got {pol_strong_above}"
+    )
+
+    pol_strong_below = finbert_engine.score_macro_polarity(
+        ["US Jobless Claims Slip to 213,000 as Labor Market Holds Steady"],
+        domain="GROWTH_JOBS",
+        outcome_hint="US Unemployment Rate Below 4.2%",
+    )
+    assert pol_strong_below["directional_shift_score"] > 0.25
+
+    pol_weak_above = finbert_engine.score_macro_polarity(
+        ["US Jobless Claims Surge to 260,000 as Layoffs Rise"],
+        domain="GROWTH_JOBS",
+        outcome_hint="US Unemployment Rate Above 4.2%",
+    )
+    assert pol_weak_above["directional_shift_score"] > 0.25
+
+    pol_neutral = finbert_engine.score_macro_polarity(
+        ["BLS scheduled to release monthly report on Friday"],
+        domain="GROWTH_JOBS",
+        outcome_hint="US Unemployment Rate Above 4.2%",
+    )
+    assert abs(pol_neutral["directional_shift_score"]) <= 0.25
+
+
+def test_near_touch_orderbook_imbalance_ignores_penny_bids(monkeypatch):
+    """Verify near-touch distance-decayed imbalance ignores deep 1c-4c YES lottery bids."""
+    fake_ob = {
+        "orderbook_fp": {
+            "yes_dollars": [
+                ["0.11", "400.0"],
+                ["0.10", "50.0"],
+                ["0.03", "5000.0"],
+                ["0.02", "8000.0"],
+                ["0.01", "10000.0"],
+            ],
+            "no_dollars": [
+                ["0.88", "2800.0"],
+                ["0.86", "400.0"],
+                ["0.75", "100.0"],
+            ],
+        }
+    }
+    monkeypatch.setattr(prediction_feed, "_get_json", lambda *args, **kwargs: fake_ob)
+    ob = prediction_feed.fetch_orderbook("KXU3-26NOV-T4.2")
+    assert ob["imbalance_ratio"] < -0.20, f"Deep penny bids distorted near-touch imbalance: {ob}"
+
+
+def test_predict_ev_consistency_and_run_cycle_endpoint(tmp_path):
+    """Verify exact EV consistency and POST /api/predictions/run-cycle telemetry without resetting real DB."""
+    iso_db = DatabaseManager(db_path=tmp_path / "predict_v82_test.db")
+    bot = PredictionBotEngine(db=iso_db)
+    mkt = PredictionMarket(
+        market_ticker="KXU3-26NOV-T4.2",
+        event_ticker="KXU3-26NOV",
+        series_ticker="KXU3",
+        event_title="US Unemployment Rate",
+        outcome_label="Above 4.2%",
+        category="Economics",
+        ui_category="MACRO_DATA",
+        domain="GROWTH_JOBS",
+        status="active",
+        result="",
+        yes_bid=0.11,
+        yes_ask=0.12,
+        no_bid=0.88,
+        no_ask=0.89,
+        last_price=0.11,
+        prev_price=0.12,
+        mid_prob=0.115,
+        volume=64000.0,
+        open_interest=54000.0,
+        open_time="2026-06-11T00:30:00Z",
+        close_time="2026-12-04T15:00:00Z",
+        contract_term_days=176,
+        days_to_close=4.0,
+        term_days_30plus=True,
+        ws_predict_eligible=True,
+        rules_primary="BLS U-3 unemployment rate.",
+    )
+    ev = EventProbabilityModel.evaluate_market(
+        market=mkt,
+        orderbook={"imbalance_ratio": -0.50},
+        macro_articles=["US Jobless Claims Slip to 213,000 as Labor Market Holds Steady"],
+        fx_usd_cad=1.39,
+        bankroll_usd=500.0,
+    )
+    side = ev["recommended_side"]
+    entry = ev["yes_ask"] if side != "NO" else ev["no_ask"]
+    fair_side = ev["ai_fair_prob"] if side != "NO" else (1.0 - ev["ai_fair_prob"])
+    ref_econ = PredictionFeeSchedule.estimate_trade_economics(5.0, entry, fair_side, fx_usd_cad=1.39)
+    assert ev["best_ev_pct"] == pytest.approx(ref_econ["net_ev_pct"], abs=0.01)
+
+    bot._record_activity("waleed", "PAPER_BUY", "Test activity entry")
+    st = bot.get_bot_status("waleed")
+    assert len(st["recent_activity"]) == 1
+    assert st["interval_seconds"] == 60
+
+    with TestClient(app) as client:
+        res_auth = client.post("/api/auth/select-profile", json={"profile_id": "waleed"})
+        assert res_auth.status_code == 200
+        token = res_auth.cookies.get(SESSION_COOKIE_NAME)
+        client.cookies.set(SESSION_COOKIE_NAME, token)
+
+        r_cyc = client.post("/api/predictions/run-cycle")
+        assert r_cyc.status_code == 200
+        payload = r_cyc.json()
+        assert payload["status"] == "SUCCESS"
+        assert "cycle" in payload
+        assert "bot_status" in payload["portfolio"]
+        assert payload["cycle"]["cycles_completed"] >= 1

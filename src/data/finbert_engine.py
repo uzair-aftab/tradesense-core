@@ -70,23 +70,80 @@ DOVISH_CUES: Dict[str, float] = {
 
 GROWTH_BULL_CUES: Dict[str, float] = {
     "beats estimates": 0.45,
+    "beats expectations": 0.45,
     "strong payrolls": 0.50,
+    "payrolls beat": 0.50,
+    "payrolls rise": 0.45,
+    "payrolls jump": 0.45,
+    "payrolls surge": 0.45,
     "hiring surges": 0.45,
+    "hiring accelerates": 0.45,
+    "hiring rebounds": 0.45,
+    "solid hiring": 0.40,
     "gdp accelerates": 0.45,
+    "gdp beats": 0.45,
     "economic boom": 0.45,
     "expansion": 0.35,
     "low unemployment": 0.35,
+    "unemployment falls": 0.45,
+    "unemployment drops": 0.45,
+    "unemployment declines": 0.45,
+    "unemployment slips": 0.45,
+    "unemployment edges down": 0.40,
+    "unemployment holds steady": 0.35,
+    "jobless claims fall": 0.50,
+    "jobless claims drop": 0.50,
+    "jobless claims slip": 0.50,
+    "jobless claims decline": 0.50,
+    "jobless claims edge down": 0.45,
+    "claims fall": 0.40,
+    "claims drop": 0.40,
+    "claims slip": 0.40,
+    "claims decline": 0.40,
+    "labor market holds steady": 0.40,
+    "labor market steady": 0.35,
+    "labor market resilient": 0.40,
+    "labor market remains": 0.30,
+    "strong labor market": 0.45,
+    "tight labor market": 0.40,
     "resilient economy": 0.35,
+    "resilient jobs": 0.40,
 }
 
 GROWTH_BEAR_CUES: Dict[str, float] = {
     "contraction": 0.50,
     "recession": 0.50,
     "negative gdp": 0.55,
+    "gdp contracts": 0.50,
+    "gdp slows": 0.40,
     "job losses": 0.45,
     "payrolls drop": 0.45,
-    "layoffs surge": 0.40,
+    "payrolls miss": 0.45,
+    "payrolls fall": 0.45,
+    "weak jobs": 0.45,
+    "hiring slows": 0.40,
+    "hiring stalls": 0.45,
+    "layoffs surge": 0.45,
+    "layoffs rise": 0.45,
+    "mass layoffs": 0.50,
     "unemployment spikes": 0.45,
+    "unemployment rises": 0.45,
+    "unemployment jumps": 0.45,
+    "unemployment surges": 0.50,
+    "unemployment climbs": 0.45,
+    "unemployment ticks up": 0.40,
+    "jobless claims rise": 0.50,
+    "jobless claims jump": 0.50,
+    "jobless claims surge": 0.50,
+    "jobless claims climb": 0.45,
+    "jobless claims spike": 0.50,
+    "claims rise": 0.40,
+    "claims jump": 0.40,
+    "claims surge": 0.45,
+    "cooling labor market": 0.40,
+    "weakening labor market": 0.45,
+    "labor market cools": 0.40,
+    "labor market weakens": 0.45,
     "slump": 0.35,
 }
 
@@ -426,7 +483,11 @@ class FinBERTEngine:
 
             elif dom == "GROWTH_JOBS":
                 gr = self._lexicon_balance(txt, GROWTH_BULL_CUES, GROWTH_BEAR_CUES)
-                g_score = float(np.clip(0.6 * gr + 0.4 * fb.net_score, -1.0, 1.0)) if gr != 0 else fb.net_score
+                if abs(gr) > 0.05:
+                    same_sign_fb = fb.net_score if (fb.net_score * gr > 0) else 0.0
+                    g_score = float(np.clip(0.80 * gr + 0.20 * same_sign_fb, -1.0, 1.0))
+                else:
+                    g_score = float(np.clip(fb.net_score * 0.20, -1.0, 1.0))
                 hd_scores.append(g_score * w)
                 # Unemployment rate moves inversely to growth/payrolls!
                 if "unemployment" in hint_low or "u3" in hint_low or "jobless" in hint_low:

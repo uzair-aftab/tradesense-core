@@ -1110,3 +1110,14 @@ async def get_prediction_portfolio(prof: UserProfile = Depends(get_current_profi
         **prediction_bot_engine.get_portfolio_summary(prof.profile_id),
         "leaderboard": prediction_bot_engine.get_predict_leaderboard(),
     }
+
+
+@app.post("/api/predictions/run-cycle")
+async def trigger_prediction_run_cycle(prof: UserProfile = Depends(get_current_profile)):
+    summary = await asyncio.to_thread(prediction_bot_engine.run_prediction_cycle)
+    return {
+        "status": "SUCCESS",
+        "cycle": summary,
+        "portfolio": prediction_bot_engine.get_portfolio_summary(prof.profile_id),
+        "leaderboard": prediction_bot_engine.get_predict_leaderboard(),
+    }
