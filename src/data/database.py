@@ -352,6 +352,32 @@ class DatabaseManager:
                 conn.execute("ALTER TABLE user_profiles ADD COLUMN use_proxy_route INTEGER DEFAULT 1;")
             except Exception:
                 pass
+            v9_pos_cols = [
+                ("tp1_price", "REAL"),
+                ("tp2_price", "REAL"),
+                ("tp1_hit", "INTEGER DEFAULT 0"),
+                ("active_stop_price", "REAL"),
+                ("peak_price", "REAL"),
+                ("trailing_stage", "TEXT DEFAULT 'INITIAL'"),
+                ("trailing_mode", "TEXT DEFAULT 'SINGLE_LOT_TRAIL'"),
+                ("timeframe", "TEXT DEFAULT '1d'"),
+                ("max_hold_bars", "INTEGER DEFAULT 20"),
+                ("realized_partial_usd", "REAL DEFAULT 0.0"),
+                ("atr_entry", "REAL DEFAULT 0.0"),
+            ]
+            existing_pos = {r["name"] for r in conn.execute("PRAGMA table_info(virtual_bot_positions)").fetchall()}
+            for col_name, col_type in v9_pos_cols:
+                if col_name not in existing_pos:
+                    conn.execute(f"ALTER TABLE virtual_bot_positions ADD COLUMN {col_name} {col_type};")
+
+            v9_trade_cols = [
+                ("side", "TEXT DEFAULT 'BUY'"),
+                ("trailing_stage", "TEXT DEFAULT 'INITIAL'"),
+            ]
+            existing_trd = {r["name"] for r in conn.execute("PRAGMA table_info(virtual_bot_trades)").fetchall()}
+            for col_name, col_type in v9_trade_cols:
+                if col_name not in existing_trd:
+                    conn.execute(f"ALTER TABLE virtual_bot_trades ADD COLUMN {col_name} {col_type};")
         logger.info("Database initialized successfully at %s", self.db_path)
 
     # ══════════════════════════════════════════════════════════════════════
@@ -867,26 +893,103 @@ class DatabaseManager:
         entry_fee_cad: float,
         dna_profile: str,
         horizon_bars: int = 5,
+        *,
+        tp1_price: Optional[float] = None,
+        tp2_price: Optional[float] = None,
+        active_stop_price: Optional[float] = None,
+        peak_price: Optional[float] = None,
+        trailing_stage: str = "INITIAL",
+        trailing_mode: str = "SINGLE_LOT_TRAIL",
+        timeframe: str = "1d",
+        max_hold_bars: int = 20,
+        atr_entry: float = 0.0,
     ) -> None:
-        """Insert or update an active virtual position."""
+        """Insert or update an active virtual position with monotonic trailing state."""
+        tp1_v = float(tp1_price) if tp1_price is not None else float(predicted_p50 if predicted_p50 > entry_price else target_p90)
+        tp2_v = float(tp2_price) if tp2_price is not None else float(target_p90)
+        act_stop = float(active_stop_price) if active_stop_price is not None else float(stop_p10)
+        peak_v = float(peak_price) if peak_price is not None else float(max(entry_price, current_price))
         with self.get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO virtual_bot_positions (
                     user_id, ticker, ws_symbol, side, quantity, entry_price, current_price,
-                    predicted_p50, target_p90, stop_p10, entry_fee_cad, dna_profile, horizon_bars
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    predicted_p50, target_p90, stop_p10, entry_fee_cad, dna_profile, horizon_bars,
+                    tp1_price, tp2_price, tp1_hit, active_stop_price, peak_price,
+                    trailing_stage, trailing_mode, timeframe, max_hold_bars, realized_partial_usd, atr_entry
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0.0, ?)
                 ON CONFLICT(user_id, ticker) DO UPDATE SET
                     current_price = excluded.current_price,
                     predicted_p50 = excluded.predicted_p50,
                     target_p90 = excluded.target_p90,
                     stop_p10 = excluded.stop_p10,
+                    tp1_price = excluded.tp1_price,
+                    tp2_price = excluded.tp2_price,
+                    active_stop_price = excluded.active_stop_price,
+                    peak_price = excluded.peak_price,
+                    trailing_stage = excluded.trailing_stage,
+                    trailing_mode = excluded.trailing_mode,
+                    timeframe = excluded.timeframe,
+                    max_hold_bars = excluded.max_hold_bars,
+                    atr_entry = excluded.atr_entry,
                     bars_held = bars_held + 1
                 """,
                 (
                     str(user_id), ticker, ws_symbol, side, quantity, entry_price, current_price,
                     predicted_p50, target_p90, stop_p10, entry_fee_cad, dna_profile, horizon_bars,
+                    tp1_v, tp2_v, act_stop, peak_v, trailing_stage, trailing_mode, timeframe, max_hold_bars, atr_entry,
                 ),
+            )
+
+    def update_virtual_position_price(self, user_id: str, ticker: str, current_price: float) -> None:
+        """Update mark-to-market price on an open virtual swing position."""
+        with self.get_connection() as conn:
+            conn.execute(
+                "UPDATE virtual_bot_positions SET current_price = ? WHERE user_id = ? AND ticker = ?",
+                (float(current_price), str(user_id), ticker),
+            )
+
+    def update_virtual_position_trailing(
+        self,
+        user_id: str,
+        ticker: str,
+        current_price: float,
+        active_stop_price: float,
+        peak_price: float,
+        trailing_stage: str,
+        tp1_hit: bool,
+        quantity: Optional[float] = None,
+        realized_partial_usd: Optional[float] = None,
+        increment_bars: bool = False,
+    ) -> None:
+        """Persist monotonic trailing stop, peak watermark, and partial TP1 state."""
+        sets = [
+            "current_price = ?",
+            "active_stop_price = ?",
+            "peak_price = ?",
+            "trailing_stage = ?",
+            "tp1_hit = ?",
+        ]
+        params: List[Any] = [
+            float(current_price),
+            float(active_stop_price),
+            float(peak_price),
+            str(trailing_stage),
+            1 if tp1_hit else 0,
+        ]
+        if quantity is not None:
+            sets.append("quantity = ?")
+            params.append(float(quantity))
+        if realized_partial_usd is not None:
+            sets.append("realized_partial_usd = COALESCE(realized_partial_usd, 0.0) + ?")
+            params.append(float(realized_partial_usd))
+        if increment_bars:
+            sets.append("bars_held = COALESCE(bars_held, 0) + 1")
+        params.extend([str(user_id), ticker])
+        with self.get_connection() as conn:
+            conn.execute(
+                f"UPDATE virtual_bot_positions SET {', '.join(sets)} WHERE user_id = ? AND ticker = ?",
+                tuple(params),
             )
 
     def delete_virtual_position(self, user_id: str, ticker: str) -> None:
@@ -914,6 +1017,8 @@ class DatabaseManager:
         exit_reason: str,
         mode: str = "LIVE_VIRTUAL",
         opened_at: Optional[str] = None,
+        side: str = "BUY",
+        trailing_stage: str = "INITIAL",
     ) -> None:
         """Record a completed virtual trade into the proof-of-edge ledger."""
         with self.get_connection() as conn:
@@ -922,14 +1027,14 @@ class DatabaseManager:
                 INSERT INTO virtual_bot_trades (
                     user_id, ticker, ws_symbol, mode, entry_price, exit_price,
                     predicted_p50, quantity, gross_pnl_cad, ws_fees_cad,
-                    net_pnl_cad, net_pnl_pct, prediction_hit, exit_reason, opened_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    net_pnl_cad, net_pnl_pct, prediction_hit, exit_reason, opened_at, side, trailing_stage
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(user_id), ticker, ws_symbol, mode, entry_price, exit_price,
                     predicted_p50, quantity, gross_pnl_cad, ws_fees_cad,
                     net_pnl_cad, net_pnl_pct, 1 if prediction_hit else 0, exit_reason,
-                    opened_at,
+                    opened_at, side, trailing_stage,
                 ),
             )
 
@@ -953,6 +1058,8 @@ class DatabaseManager:
                 exit_reason=str(d.get("exit_reason", "")),
                 mode=str(d.get("mode", "LIVE_VIRTUAL")),
                 opened_at=d.get("opened_at"),
+                side=str(d.get("side", "BUY")),
+                trailing_stage=str(d.get("trailing_stage", "INITIAL")),
             )
         else:
             self.record_virtual_trade(trade_data_or_user_id, *args, **kwargs)

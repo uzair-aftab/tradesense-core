@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,11 +23,13 @@ import pandas as pd
 
 from src.data.data_feed import DataLake
 from src.data.database import DatabaseManager, db_manager
+from src.data.market_intel import market_intel
 from src.data.profiles import profile_manager
 from src.data.ws_catalog import WealthsimpleAsset, WealthsimpleCatalog, WealthsimpleFeeSchedule
 from src.models.model_zoo import ModelZooEngine, build_ml_feature_matrix
 from src.models.profit_engine import MarketHoursGuard, PositionRiskSizer, TrailingStopRatchet
-from src.models.regime import RegimeClassifier
+from src.models.regime import MarketRegime, RegimeClassifier
+from src.models.signal_engine import SwingSignalEngine
 from src.utils.logger import get_logger
 
 logger = get_logger("hfp.virtual_bot")
@@ -88,24 +91,56 @@ class VirtualBotEngine:
 
     _activity_log: List[Dict[str, Any]] = []
     _last_heartbeat: Optional[datetime.datetime] = None
+    _cycles_completed: int = 0
+    _last_cycle_summary: Dict[str, Any] = {}
+    _state_lock = threading.Lock()
 
     def __init__(self, db: Optional[DatabaseManager] = None):
         self.db = db or db_manager
 
+    @staticmethod
+    def _live_fx() -> float:
+        try:
+            snap = market_intel.get_macro_pulse(force_refresh=False)
+            return float(getattr(snap, "usd_cad", 1.39) or 1.39)
+        except Exception:
+            return 1.39
+
     @classmethod
-    def get_activity_log(cls, limit: int = 20) -> List[Dict[str, Any]]:
-        return cls._activity_log[-limit:]
+    def get_activity_log(cls, limit: int = 20, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with cls._state_lock:
+            items = list(cls._activity_log)
+        if user_id:
+            uid = str(user_id).lower().strip()
+            items = [x for x in items if str(x.get("user_id", "")).lower() in (uid, "system")]
+        return items[-limit:]
+
+    @classmethod
+    def get_bot_status(cls, user_id: Optional[str] = None) -> Dict[str, Any]:
+        with cls._state_lock:
+            hb = cls._last_heartbeat.isoformat(timespec="seconds") if cls._last_heartbeat else None
+            cycles = cls._cycles_completed
+            last_sum = dict(cls._last_cycle_summary)
+        recent = list(reversed(cls.get_activity_log(limit=12, user_id=user_id)))
+        return {
+            "last_cycle_ts": hb,
+            "cycles_completed": cycles,
+            "interval_seconds": 60,
+            "last_cycle_summary": last_sum,
+            "recent_activity": recent,
+        }
 
     @classmethod
     def log_event(cls, user_id: str, action: str, details: str) -> None:
-        cls._activity_log.append({
-            "timestamp": datetime.datetime.now().strftime("%I:%M:%S %p"),
-            "user_id": user_id,
-            "action": action,
-            "details": details,
-        })
-        if len(cls._activity_log) > 100:
-            cls._activity_log = cls._activity_log[-100:]
+        with cls._state_lock:
+            cls._activity_log.append({
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC"),
+                "user_id": user_id,
+                "action": action,
+                "details": details,
+            })
+            if len(cls._activity_log) > 100:
+                cls._activity_log = cls._activity_log[-100:]
 
     # ─────────────────────────────────────────────────────────────────────────
     # 1. Manual & Automated Paper Order Execution (Proxy-Aware)
@@ -278,6 +313,190 @@ class VirtualBotEngine:
             "net_pnl_cad": round(net_pnl_cad, 2),
             "net_pnl_pct": round(net_pnl_pct, 2),
             "fees_cad": round(total_fees_cad, 2),
+        }
+
+    def execute_partial_tp1_exit(
+        self,
+        user_id: str,
+        ticker: str,
+        sell_price_usd: float,
+        fraction: float = 0.5,
+        new_active_stop: Optional[float] = None,
+        new_peak: Optional[float] = None,
+        fx_usd_cad: float = 1.39,
+    ) -> Dict[str, Any]:
+        """Scale out a partial fraction (default 50%) at TP1 and arm trailing runner."""
+        positions = self.db.get_virtual_positions(user_id)
+        pos = next((p for p in positions if p["ticker"] == ticker), None)
+        if not pos:
+            return {"status": "ERROR", "message": f"Open position {ticker} not found."}
+
+        qty_total = float(pos["quantity"])
+        sell_qty = qty_total * min(max(float(fraction), 0.1), 0.9)
+        rem_qty = qty_total - sell_qty
+        if rem_qty <= 1e-6:
+            return self.execute_paper_close(user_id, ticker, exit_reason="TRAILING_PROFIT_TP1", manual_exit_price=sell_price_usd, fx_usd_cad=fx_usd_cad)
+
+        entry_p = float(pos["entry_price"])
+        acct = self.db.get_or_create_virtual_account(user_id)
+        cash = float(acct["virtual_cash_cad"])
+        asset = WealthsimpleCatalog.resolve_asset(ticker)
+        is_crypto = asset.category == "CRYPTO"
+        one_way_pct = 0.13 if is_crypto else 0.04
+        gross_val = sell_qty * float(sell_price_usd)
+        exit_fee = gross_val * (one_way_pct / 100.0)
+        entry_fee_share = float(pos.get("entry_fee_cad", 0.0)) * float(fraction)
+        entry_val = sell_qty * entry_p
+        net_pnl = (gross_val - entry_val) - (entry_fee_share + exit_fee)
+        net_pct = (net_pnl / max(entry_val, 1e-4)) * 100.0
+
+        self.db.update_virtual_account(user_id, virtual_cash_cad=round(cash + gross_val - exit_fee, 2))
+        self.db.record_virtual_trade(
+            user_id=user_id,
+            ticker=ticker,
+            ws_symbol=pos["ws_symbol"],
+            entry_price=entry_p,
+            exit_price=round(sell_price_usd, 4),
+            predicted_p50=float(pos.get("tp1_price") or pos["predicted_p50"]),
+            quantity=round(sell_qty, 6),
+            gross_pnl_cad=round(gross_val - entry_val, 2),
+            ws_fees_cad=round(entry_fee_share + exit_fee, 2),
+            net_pnl_cad=round(net_pnl, 2),
+            net_pnl_pct=round(net_pct, 2),
+            prediction_hit=(net_pnl > 0),
+            exit_reason="TP1_PARTIAL_50PCT",
+            mode="LIVE_VIRTUAL",
+            opened_at=pos.get("opened_at", ""),
+            side="BUY",
+            trailing_stage="TRAILING_PROFIT_TP1",
+        )
+        self.db.update_virtual_position_trailing(
+            user_id=user_id,
+            ticker=ticker,
+            current_price=sell_price_usd,
+            active_stop_price=float(new_active_stop or pos.get("active_stop_price") or entry_p),
+            peak_price=float(new_peak or max(entry_p, sell_price_usd)),
+            trailing_stage="TRAILING_PROFIT_TP1",
+            tp1_hit=True,
+            quantity=rem_qty,
+            realized_partial_usd=net_pnl,
+        )
+        msg = f"Partial 50% TP1 Exit on {ticker} @ ${sell_price_usd:,.2f} -> Realized ${net_pnl:+,.2f} USD; runner armed"
+        self.log_event(user_id, "TP1_PARTIAL_50PCT", msg)
+        return {"status": "SUCCESS", "message": msg, "net_pnl_usd": round(net_pnl, 2)}
+
+    def execute_paper_signal(
+        self,
+        user_id: str,
+        signal: Dict[str, Any],
+        capital_usd: Optional[float] = None,
+        trailing_mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Strictly Long-Only v9 signal paper entry with ATR SL, TP1/TP2, and trailing lock."""
+        sig_type = str(signal.get("signal", "WAIT")).upper().strip()
+        if sig_type not in ("BUY", "STRONG_BUY"):
+            return {
+                "status": "ERROR",
+                "message": f"Long-only guard: '{sig_type}' cannot open short positions. Only BUY / STRONG_BUY enter long.",
+            }
+
+        sym = str(signal["symbol"]).upper().strip()
+        acct = self.db.get_or_create_virtual_account(user_id)
+        cash_usd = float(acct["virtual_cash_cad"])
+        open_pos = self.db.get_virtual_positions(user_id)
+        if any(p["ticker"] == sym for p in open_pos):
+            return {"status": "ERROR", "message": f"Already holding an open virtual position in {sym}."}
+
+        entry_price = float(signal["entry_price"])
+        stop_loss = float(signal["stop_loss"])
+        tp1_price = float(signal["tp1_price"])
+        tp2_price = float(signal["tp2_price"])
+        rt_fee_pct = float(signal.get("round_trip_fee_pct", 0.08))
+        mode_norm = (trailing_mode or signal.get("trailing_profit_mode") or "SINGLE_LOT_TRAIL").upper().strip()
+        if mode_norm not in ("SINGLE_LOT_TRAIL", "HYBRID_SCALE_OUT"):
+            mode_norm = "SINGLE_LOT_TRAIL"
+
+        # Portfolio equity & heat sizing (1.5% stop risk, 20% cap or 10% for new IPO, 6.0% max heat)
+        pos_val = sum(float(p["quantity"]) * float(p["current_price"]) for p in open_pos)
+        equity_usd = cash_usd + pos_val
+        sl_frac = max((entry_price - stop_loss) / max(entry_price, 1e-6), 0.01)
+
+        if capital_usd is not None and float(capital_usd) > 0:
+            alloc = float(capital_usd)
+        else:
+            existing_heat = sum(
+                float(p["quantity"]) * float(p["entry_price"]) * max(
+                    (float(p["entry_price"]) - float(p.get("active_stop_price") or p["stop_p10"])) / max(float(p["entry_price"]), 1e-6),
+                    0.0,
+                )
+                for p in open_pos
+            )
+            avail_heat = max(0.0, equity_usd * 0.06 - existing_heat)
+            max_cap_frac = 0.10 if signal.get("is_ipo_fallback") else 0.20
+            risk_alloc = (equity_usd * 0.015) / sl_frac
+            heat_alloc = avail_heat / sl_frac
+            alloc = min(risk_alloc, heat_alloc, equity_usd * max_cap_frac, cash_usd * 0.96)
+
+        if alloc < 50.0:
+            return {"status": "ERROR", "message": f"Allocation (${alloc:,.2f}) below $50 USD minimum or portfolio heat cap reached."}
+
+        entry_fee = alloc * ((rt_fee_pct / 2.0) / 100.0)
+        total_cost = alloc + entry_fee
+        if total_cost > cash_usd:
+            return {"status": "ERROR", "message": f"Insufficient cash (${cash_usd:,.2f} USD vs ${total_cost:,.2f} required)."}
+
+        qty = alloc / entry_price
+        asset = WealthsimpleCatalog.resolve_asset(sym)
+        if not asset.fractional_supported:
+            qty = math.floor(qty)
+            if qty <= 0:
+                return {"status": "ERROR", "message": "Capital insufficient for 1 share."}
+            alloc = qty * entry_price
+            entry_fee = alloc * ((rt_fee_pct / 2.0) / 100.0)
+            total_cost = alloc + entry_fee
+
+        self.db.update_virtual_account(user_id, virtual_cash_cad=round(cash_usd - total_cost, 2))
+        self.db.save_virtual_position(
+            user_id=user_id,
+            ticker=sym,
+            ws_symbol=asset.ws_display_symbol,
+            side="BUY",
+            quantity=round(qty, 6),
+            entry_price=round(entry_price, 4),
+            current_price=round(entry_price, 4),
+            predicted_p50=round(tp1_price, 4),
+            target_p90=round(tp2_price, 4),
+            stop_p10=round(stop_loss, 4),
+            entry_fee_cad=round(entry_fee, 2),
+            dna_profile=f"V9_{mode_norm}",
+            horizon_bars=int(signal.get("horizon_bars", 5)),
+            tp1_price=round(tp1_price, 4),
+            tp2_price=round(tp2_price, 4),
+            active_stop_price=round(stop_loss, 4),
+            peak_price=round(entry_price, 4),
+            trailing_stage="INITIAL",
+            trailing_mode=mode_norm,
+            timeframe=str(signal.get("timeframe", "1D")),
+            max_hold_bars=int(signal.get("max_hold_bars", 20)),
+            atr_entry=float(signal.get("atr_14", 0.0)),
+        )
+
+        msg = (
+            f"BUY {qty:.4f} {sym} @ ${entry_price:,.2f} | SL ${stop_loss:,.2f} | "
+            f"TP1 ${tp1_price:,.2f} | TP2 ${tp2_price:,.2f} ({mode_norm})"
+        )
+        self.log_event(user_id, "SIGNAL_BUY", msg)
+        logger.info("[%s] v9 Paper Signal Entry: %s", user_id, msg)
+        return {
+            "status": "SUCCESS",
+            "message": msg,
+            "symbol": sym,
+            "entry_price": round(entry_price, 4),
+            "stop_loss": round(stop_loss, 4),
+            "tp1_price": round(tp1_price, 4),
+            "tp2_price": round(tp2_price, 4),
+            "trailing_mode": mode_norm,
+            "alloc_usd": round(alloc, 2),
         }
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -527,16 +746,41 @@ class VirtualBotEngine:
         )
 
     # ─────────────────────────────────────────────────────────────────────────
-    # 3. Autonomous 60-Second Background Bot Loop
+    # 3. Autonomous 60-Second Background Bot Loop (v9 26-Symbol Forward Sim)
     # ─────────────────────────────────────────────────────────────────────────
-    def run_autonomous_bot_cycle(self) -> None:
+    def run_autonomous_bot_cycle(self) -> Dict[str, Any]:
         """
-        Executes a background pass over all active armed virtual bot profiles:
-          1. Marks open positions to live market and enforces ratchet stops/targets.
-          2. Auto-executes high-conviction paper trades for active symbol if flat.
+        Executes a background pass over all armed virtual bot profiles:
+          1. Marks open positions to live price/high/low and enforces monotonic
+             3-stage trailing stops + TP1 scale-outs/runners.
+          2. Scans 26-symbol Equities & Crypto universe once and auto-enters top
+             long-only BUY signals up to 6 concurrent positions & 6.0% portfolio heat.
         """
-        self._last_heartbeat = datetime.datetime.now()
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        with self._state_lock:
+            self._last_heartbeat = now_dt
+
         profiles = profile_manager.list_profiles()
+        fx = self._live_fx()
+        marked_positions = 0
+        closed_count = 0
+        partial_tp1_count = 0
+        auto_buys = 0
+
+        # Single shared universe scan across all profiles per cycle
+        try:
+            scanned_signals = SwingSignalEngine.scan_universe(
+                asset_class="ALL",
+                signal_filter="ALL",
+                timeframe="AUTO",
+                trailing_mode="SINGLE_LOT_TRAIL",
+                force_refresh=False,
+                fx_usd_cad=fx,
+            )
+        except Exception as exc:
+            logger.debug("Swing signal universe scan skipped: %s", exc)
+            scanned_signals = []
+        sig_by_sym = {s["symbol"]: s for s in scanned_signals}
 
         for prof in profiles:
             acct = self.db.get_or_create_virtual_account(prof.profile_id)
@@ -546,73 +790,136 @@ class VirtualBotEngine:
             user_id = prof.profile_id
             positions = self.db.get_virtual_positions(user_id)
 
-            # 1. Manage open positions
+            # 1. Manage open positions with monotonic 3-stage trailing SL/TP
             for pos in positions:
                 ticker = pos["ticker"]
                 try:
+                    asset = WealthsimpleCatalog.resolve_asset(ticker)
+                    is_crypto = asset.category == "CRYPTO"
                     df = DataLake().pipeline(ticker, timeframe="15m", lookback="3d", include_sentiment=False, normalise=False)
                     if df is None or len(df) < 2:
                         continue
                     curr_price = float(df["Close"].iloc[-1])
-                    entry_price = float(pos["entry_price"])
-                    target = float(pos["target_p90"])
-                    initial_stop = float(pos["stop_p10"])
+                    bar_high = float(df["High"].iloc[-1]) if "High" in df.columns else curr_price
+                    bar_low = float(df["Low"].iloc[-1]) if "Low" in df.columns else curr_price
+                    if asset.currency == "CAD" and fx > 0:
+                        curr_price /= fx
+                        bar_high /= fx
+                        bar_low /= fx
 
+                    entry_price = float(pos["entry_price"])
+                    tp1_price = float(pos.get("tp1_price") or pos["predicted_p50"])
+                    tp2_price = float(pos.get("tp2_price") or pos["target_p90"])
+                    initial_stop = float(pos["stop_p10"])
+                    prev_stop = float(pos.get("active_stop_price") or initial_stop)
+                    prev_peak = float(pos.get("peak_price") or entry_price)
+                    tp1_hit = bool(pos.get("tp1_hit", 0))
+                    trail_mode = str(pos.get("trailing_mode") or "SINGLE_LOT_TRAIL")
+                    atr_val = float(pos.get("atr_entry") or 0.0) or (curr_price * (0.022 if is_crypto else 0.015))
+                    rt_fee = 0.26 if is_crypto else 0.08
+
+                    # Conservative stop check against bar low using previously persisted stop
+                    if min(curr_price, bar_low) <= prev_stop:
+                        prev_stage = str(pos.get("trailing_stage") or "INITIAL")
+                        ex_reason = (
+                            "STOP_LOSS"
+                            if prev_stage == "INITIAL"
+                            else ("BREAKEVEN_EXIT" if prev_stage == "BREAKEVEN_LOCK" else "TRAILING_PROFIT_EXIT")
+                        )
+                        res_cl = self.execute_paper_close(user_id, ticker, exit_reason=ex_reason, manual_exit_price=prev_stop, fx_usd_cad=fx)
+                        if res_cl.get("status") == "SUCCESS":
+                            closed_count += 1
+                        continue
+
+                    # Advance peak & ratchet monotonic stop
                     ratchet = TrailingStopRatchet.evaluate_stop(
                         entry_price=entry_price,
-                        current_price=curr_price,
+                        current_price=max(curr_price, bar_high),
                         initial_stop_price=initial_stop,
-                        target_price=target,
+                        target_price=tp2_price,
+                        round_trip_fee_pct=rt_fee,
+                        atr=atr_val,
+                        peak_price=prev_peak,
+                        prev_stop_price=prev_stop,
+                        tp1_price=tp1_price,
+                        tp2_price=tp2_price,
+                        tp1_hit=tp1_hit,
+                        trailing_mode=trail_mode,
+                        is_crypto=is_crypto,
                     )
-                    active_stop = ratchet["stop_price"]
 
-                    # Check exit triggers
-                    if curr_price >= target:
-                        self.execute_paper_close(user_id, ticker, exit_reason="TARGET_P90")
-                    elif curr_price <= active_stop:
-                        self.execute_paper_close(user_id, ticker, exit_reason="STOP_LOSS")
-                    else:
-                        # Update current mark
-                        self.db.update_virtual_position_price(user_id, ticker, curr_price)
+                    if ratchet.get("scale_out_tp1_now"):
+                        res_pt = self.execute_partial_tp1_exit(
+                            user_id,
+                            ticker,
+                            sell_price_usd=curr_price,
+                            fraction=0.5,
+                            new_active_stop=ratchet["stop_price"],
+                            new_peak=ratchet["peak_price"],
+                            fx_usd_cad=fx,
+                        )
+                        if res_pt.get("status") == "SUCCESS":
+                            partial_tp1_count += 1
+                        continue
+
+                    # Breakeven-protected rule from 1-yr backtest: only exit on BEAR signal while in INITIAL stage
+                    latest_sig = sig_by_sym.get(ticker)
+                    if ratchet["stage"] == "INITIAL" and latest_sig and latest_sig.get("signal") == "SELL":
+                        res_cl = self.execute_paper_close(user_id, ticker, exit_reason="BEAR_REVERSAL_EXIT", manual_exit_price=curr_price, fx_usd_cad=fx)
+                        if res_cl.get("status") == "SUCCESS":
+                            closed_count += 1
+                        continue
+
+                    self.db.update_virtual_position_trailing(
+                        user_id=user_id,
+                        ticker=ticker,
+                        current_price=round(curr_price, 4),
+                        active_stop_price=ratchet["stop_price"],
+                        peak_price=ratchet["peak_price"],
+                        trailing_stage=ratchet["stage"],
+                        tp1_hit=ratchet["tp1_hit"],
+                    )
+                    marked_positions += 1
                 except Exception as exc:
                     logger.debug("Error updating position %s for %s: %s", ticker, user_id, exc)
 
-            # 2. Check auto-entry if flat
-            if not positions:
-                active_sym = prof.active_symbol
-                asset = WealthsimpleCatalog.resolve_asset(active_sym)
-                status = MarketHoursGuard.get_market_status(asset)
-                if status["is_open"]:
-                    try:
-                        df_act = DataLake().pipeline(active_sym, timeframe="1h", lookback="30d", include_sentiment=False, normalise=False)
-                        if df_act is not None and len(df_act) >= 25:
-                            regime_ctx = RegimeClassifier().classify(df_act)
-                            if regime_ctx.cash_preservation_active:
-                                logger.debug("[%s] Skipping auto-entry on %s: %s", user_id, active_sym, regime_ctx.reason)
-                                continue
+            # 2. Auto-enter top BUY signals across the 26-symbol universe (up to 6 open slots)
+            open_after = self.db.get_virtual_positions(user_id)
+            held_set = {p["ticker"].upper() for p in open_after}
+            if len(open_after) < 6 and scanned_signals:
+                entries_this_cycle = 0
+                for sig in scanned_signals:
+                    if len(open_after) + entries_this_cycle >= 6 or entries_this_cycle >= 2:
+                        break
+                    if sig.get("signal") not in ("STRONG_BUY", "BUY"):
+                        continue
+                    if sig["symbol"].upper() in held_set:
+                        continue
+                    res_buy = self.execute_paper_signal(user_id=user_id, signal=sig, trailing_mode="SINGLE_LOT_TRAIL")
+                    if res_buy.get("status") == "SUCCESS":
+                        auto_buys += 1
+                        entries_this_cycle += 1
+                        held_set.add(sig["symbol"].upper())
 
-                            zoo_res = ModelZooEngine.train_and_evaluate(df_act, asset, horizon_bars=5)
-                            oos_skill = float(zoo_res.get("denoising_audit", {}).get("ensemble_oos_skill_pct", 0.0))
-                            exp_ret = float(zoo_res.get("exp_return_pct", 0.0))
-                            if oos_skill <= 0.0:
-                                logger.debug("[%s] Skipping auto-entry on %s: negative OOS skill %.1f%%", user_id, active_sym, oos_skill)
-                                continue
+        with self._state_lock:
+            self._cycles_completed += 1
+            cyc_num = self._cycles_completed
+            summary = {
+                "timestamp": now_dt.isoformat(timespec="seconds"),
+                "marked_positions": marked_positions,
+                "closed_count": closed_count,
+                "partial_tp1_count": partial_tp1_count,
+                "auto_buys": auto_buys,
+                "cycles_completed": cyc_num,
+            }
+            self._last_cycle_summary = summary
 
-                            primary, exec_a, _ = WealthsimpleCatalog.get_execution_route(active_sym, use_proxy=prof.use_proxy_route)
-                            fee_res = WealthsimpleFeeSchedule.calculate_fee(exec_a, 500.0, prof.ws_tier, prof.usd_account_active)
-                            hurdle = fee_res.round_trip_total_pct * 1.6
-
-                            if exp_ret >= hurdle and exp_ret > 0.8:
-                                # High conviction + proven OOS skill + favorable regime: open paper trade
-                                self.execute_paper_buy(
-                                    user_id=user_id,
-                                    symbol=active_sym,
-                                    capital_cad=500.0,
-                                    use_proxy=prof.use_proxy_route,
-                                    dna_profile="AUTONOMOUS_BOT",
-                                )
-                    except Exception as exc:
-                        logger.debug("Auto-entry check error for %s: %s", user_id, exc)
+        self.log_event(
+            "system",
+            "SWING_CYCLE",
+            f"Cycle #{cyc_num}: marked {marked_positions}, TP1 partials {partial_tp1_count}, closed {closed_count}, new BUY entries {auto_buys}.",
+        )
+        return summary
 
 
 # Global singleton instance

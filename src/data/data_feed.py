@@ -55,7 +55,7 @@ logger = get_logger("hfp.data_feed")
 # ---------------------------------------------------------------------------
 # Type aliases
 # ---------------------------------------------------------------------------
-Timeframe = Literal["1m", "5m", "15m", "1h", "1d"]
+Timeframe = Literal["1m", "5m", "15m", "1h", "4h", "1d"]
 OHLCV_COLS = ["Open", "High", "Low", "Close", "Volume"]
 
 # ---------------------------------------------------------------------------
@@ -66,6 +66,7 @@ _MAX_LOOKBACK: Dict[str, int] = {
     "5m":  60,
     "15m": 60,
     "1h":  730,
+    "4h":  730,
     "1d":  3650,
 }
 
@@ -153,15 +154,21 @@ class DataLake:
 
         logger.info("Fetching %s  tf=%s  lookback=%s", ticker, timeframe, lookback)
 
+        # Causal 4h synthesis from 1h bars (zero future lookahead)
+        fetch_interval = "1h" if timeframe == "4h" else timeframe
+        fetch_lookback = lookback
+        if timeframe == "4h" and lookback in ("5d", "15d", "30d"):
+            fetch_lookback = "90d"
+
         # ── Fetch with retry logic ────────────────────────────────
         df = pd.DataFrame()
         for attempt in range(1, self.max_retries + 1):
             try:
                 tkr = yf.Ticker(ticker)
                 if start and end:
-                    df = tkr.history(interval=timeframe, start=start, end=end, auto_adjust=True)
+                    df = tkr.history(interval=fetch_interval, start=start, end=end, auto_adjust=True)
                 else:
-                    df = tkr.history(interval=timeframe, period=lookback, auto_adjust=True)
+                    df = tkr.history(interval=fetch_interval, period=fetch_lookback, auto_adjust=True)
                 break
             except Exception as exc:
                 wait = 2 ** attempt
@@ -187,6 +194,23 @@ class DataLake:
 
         df = df[OHLCV_COLS].copy()
         df.dropna(subset=["Close", "Volume"], inplace=True)
+
+        if timeframe == "4h" and not df.empty:
+            idx = pd.to_datetime(df.index)
+            if idx.tz is None:
+                idx = idx.tz_localize("UTC")
+            else:
+                idx = idx.tz_convert("UTC")
+            df.index = idx
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+            df = df.resample("4h", origin="epoch").agg({
+                "Open": "first",
+                "High": "max",
+                "Low": "min",
+                "Close": "last",
+                "Volume": "sum",
+            }).dropna(subset=["Open", "High", "Low", "Close"])
+            df = df[df["Close"] > 0].copy()
 
         # ── Store in cache ────────────────────────────────────────
         if self.use_cache and self._cache and not (start or end):

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TradeSense v8.2 — Wealthsimple Predict &amp; Quant Sandbox</title>
+  <title>TradeSense v9.0 — Signals, Trailing Risk &amp; WS Predict Sandbox</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- TradingView Lightweight Charts v4 -->
   <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
@@ -55,6 +55,7 @@
         <div class="flex items-center p-0.5 rounded-lg bg-slate-900 border border-slate-800 shrink-0">
           <button type="button" class="pill-btn timeframe-btn" data-tf="15m">15m</button>
           <button type="button" class="pill-btn timeframe-btn active" data-tf="1h">1h</button>
+          <button type="button" class="pill-btn timeframe-btn" data-tf="4h">4h</button>
           <button type="button" class="pill-btn timeframe-btn" data-tf="1d">1D</button>
         </div>
       </div>
@@ -337,22 +338,39 @@
         <!-- Right 4 Columns: Virtual Bot & Wealthsimple Order Ticket -->
         <div class="lg:col-span-4 space-y-4">
           
-          <!-- Card 1: Paper Swing Bot (Simulated USD) -->
+          <!-- Card 1: Paper Swing Bot (Simulated USD · 26-Symbol Forward Runner) -->
           <div class="card p-4 space-y-3">
-            <div class="flex items-center justify-between pb-2 border-b border-slate-800">
+            <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
               <div>
                 <div class="flex items-center gap-2">
                   <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></div>
-                  <span class="font-bold text-xs text-white uppercase tracking-wider">Paper Swing Bot (Simulated USD)</span>
+                  <span class="font-bold text-xs text-white uppercase tracking-wider">Paper Swing Bot (26 Symbols · Long-Only)</span>
                 </div>
-                <span class="text-[10px] text-slate-400 block mt-0.5">Regime &amp; OOS skill-gated simulator — never touches real Wealthsimple funds</span>
+                <span id="swing-bot-heartbeat-text" class="text-[10px] font-mono text-slate-400 block mt-0.5">60s Cycle · 3-Stage Monotonic Trailing SL/TP</span>
               </div>
-              <span id="bot-heartbeat-text" class="text-[10px] font-mono text-slate-400 shrink-0">60s Cycle</span>
+              <button
+                type="button"
+                id="btn-swing-run-cycle"
+                onclick="runSwingBotCycleNow()"
+                class="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold transition shrink-0"
+              >
+                Run Sim Now
+              </button>
             </div>
 
-            <!-- Open Position Display OR Paper Buy Button -->
+            <!-- Active Symbol Open Position Display -->
             <div id="virtual-position-box" class="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-2 text-xs">
               <!-- Dynamically populated: either active position details or Flat state -->
+            </div>
+
+            <!-- All Open Virtual Swing Positions Across Universe -->
+            <div id="swing-all-open-box" class="space-y-1.5 text-[11px] max-h-40 overflow-y-auto">
+              <!-- Dynamically populated -->
+            </div>
+
+            <!-- Recent Autonomous Bot Activity -->
+            <div id="swing-bot-activity-list" class="p-2 rounded bg-slate-950/70 border border-slate-800/80 text-[10px] font-mono text-slate-400 space-y-1 max-h-24 overflow-y-auto">
+              <div>Autonomous forward paper bot marks trailing stops every 60s and auto-enters top BUY signals.</div>
             </div>
 
             <!-- 4-Stat Walk-Forward Mini Grid -->
@@ -376,13 +394,37 @@
             </div>
           </div>
 
-          <!-- Card 2: Manual Reference Ticket (USD) -->
-          <div class="card p-4 space-y-3.5">
+          <!-- Card 2: v9 Long-Only Reference & Execution Ticket (USD) -->
+          <div class="card p-4 space-y-3">
             <div class="flex items-center justify-between pb-2 border-b border-slate-800">
-              <span class="font-bold text-xs text-white uppercase tracking-wider">Swing Reference Ticket (USD)</span>
+              <div>
+                <span class="font-bold text-xs text-white uppercase tracking-wider block">Signal Execution Ticket (USD)</span>
+                <span id="ticket-horizon-badge" class="text-[10px] font-mono text-sky-400">Horizon: 1D (5-15 trading days)</span>
+              </div>
               <span id="ticket-ws-tier-badge" class="text-[10px] font-semibold px-2 py-0.5 rounded bg-sky-950 text-sky-300 border border-sky-800">
                 WS Core
               </span>
+            </div>
+
+            <!-- Active Signal Badge + Trailing Rule -->
+            <div id="ticket-signal-summary" class="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-2 text-xs">
+              <div>
+                <span id="ticket-signal-badge" class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-bold text-[10px]">WAIT</span>
+                <span id="ticket-signal-guidance" class="text-[11px] text-slate-400 block mt-1">Evaluating confluence...</span>
+              </div>
+              <div class="text-right font-mono text-[10px] text-slate-400">
+                <div>R:R TP1: <strong id="ticket-rr-tp1" class="text-emerald-400">—</strong></div>
+                <div>Trail BE: <strong id="ticket-be-price" class="text-amber-300">—</strong></div>
+              </div>
+            </div>
+
+            <!-- Trailing Profit Mode Selector -->
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="text-slate-400 text-[11px]">Trailing Profit Mode</span>
+              <select id="ticket-trailing-mode" onchange="onTrailingModeChanged(this.value)" class="bg-slate-950 border border-slate-800 rounded px-2 py-1 text-[11px] text-sky-300 font-semibold focus:outline-none">
+                <option value="SINGLE_LOT_TRAIL" selected>100% Trailing TP (Default)</option>
+                <option value="HYBRID_SCALE_OUT">Hybrid 50% TP1 + Runner</option>
+              </select>
             </div>
 
             <!-- Optimal CAD Proxy Switch (Hidden unless toggled / Canadian TSX route) -->
@@ -431,7 +473,6 @@
 
             <!-- 1-Click Clipboard Copy Fields -->
             <div class="space-y-2 pt-1 text-xs">
-              
               <div>
                 <span class="text-slate-500 block text-[10px] uppercase font-semibold mb-1">Limit Entry Price</span>
                 <div class="copy-box" onclick="copyToClipboard(document.getElementById('copy-entry-price').innerText, 'Limit Entry')">
@@ -443,41 +484,52 @@
                 </div>
               </div>
 
-              <div class="grid grid-cols-2 gap-2">
+              <div class="grid grid-cols-3 gap-2">
                 <div>
-                  <span class="text-slate-500 block text-[10px] uppercase font-semibold mb-1">Take Profit (P90)</span>
-                  <div class="copy-box" onclick="copyToClipboard(document.getElementById('copy-tp-price').innerText, 'Take Profit')">
-                    <span class="font-mono font-bold text-emerald-400" id="copy-tp-price">$21.32</span>
-                    <svg class="w-3 h-3 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>
+                  <span class="text-slate-500 block text-[10px] uppercase font-semibold mb-1">TP1 (Trail Arm)</span>
+                  <div class="copy-box px-2" onclick="copyToClipboard(document.getElementById('copy-tp-price').innerText, 'TP1')">
+                    <span class="font-mono font-bold text-emerald-400 text-[11px]" id="copy-tp-price">$21.32</span>
                   </div>
                 </div>
-
                 <div>
-                  <span class="text-slate-500 block text-[10px] uppercase font-semibold mb-1">Stop Loss (P10)</span>
-                  <div class="copy-box" onclick="copyToClipboard(document.getElementById('copy-sl-price').innerText, 'Stop Loss')">
-                    <span class="font-mono font-bold text-rose-400" id="copy-sl-price">$19.98</span>
-                    <svg class="w-3 h-3 text-slate-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"/></svg>
+                  <span class="text-slate-500 block text-[10px] uppercase font-semibold mb-1">TP2 (Runner)</span>
+                  <div class="copy-box px-2" onclick="copyToClipboard(document.getElementById('copy-tp2-price').innerText, 'TP2')">
+                    <span class="font-mono font-bold text-sky-400 text-[11px]" id="copy-tp2-price">$22.10</span>
+                  </div>
+                </div>
+                <div>
+                  <span class="text-slate-500 block text-[10px] uppercase font-semibold mb-1">Trailing SL</span>
+                  <div class="copy-box px-2" onclick="copyToClipboard(document.getElementById('copy-sl-price').innerText, 'Trailing Stop Loss')">
+                    <span class="font-mono font-bold text-rose-400 text-[11px]" id="copy-sl-price">$19.98</span>
                   </div>
                 </div>
               </div>
-
             </div>
 
-            <!-- Action Buttons: Paper Buy & Real Wealthsimple Fill -->
-            <div class="grid grid-cols-2 gap-2 pt-2">
+            <!-- Action Buttons: Paper Buy, Copy Full Ticket & Real Fill -->
+            <div class="space-y-2 pt-1">
+              <div class="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onclick="submitPaperBuy()"
+                  class="w-full py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs transition flex items-center justify-center gap-1.5 shadow-sm"
+                >
+                  <span>Paper Buy ($<span id="btn-paper-alloc">500</span>)</span>
+                </button>
+                <button
+                  type="button"
+                  onclick="openLogRealTradeModal()"
+                  class="w-full py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-1.5"
+                >
+                  <span>Log Real WS Fill</span>
+                </button>
+              </div>
               <button
                 type="button"
-                onclick="submitPaperBuy()"
-                class="w-full py-2.5 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs transition flex items-center justify-center gap-1.5 shadow-sm"
+                onclick="copyActiveSignalTicket()"
+                class="w-full py-1.5 px-3 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-semibold transition"
               >
-                <span>Paper Buy ($<span id="btn-paper-alloc">500</span>)</span>
-              </button>
-              <button
-                type="button"
-                onclick="openLogRealTradeModal()"
-                class="w-full py-2.5 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs transition flex items-center justify-center gap-1.5"
-              >
-                <span>Log Real WS Fill</span>
+                Copy Full Signal Ticket (SL / TP1 / TP2 / Trailing / Horizon)
               </button>
             </div>
 
@@ -485,6 +537,56 @@
 
         </div>
 
+      </div>
+
+      <!-- Equities & Crypto Long-Only Signals Feed (All 26 Symbols) -->
+      <div id="signals-board-card" class="card p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+          <div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-bold text-xs text-white uppercase tracking-wider">Equities &amp; Crypto Signals Board (26 Symbols · Long-Only)</span>
+              <span id="signals-count-badges" class="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">Loading signals...</span>
+            </div>
+            <span class="text-[11px] text-slate-400">1D Equities (5-15d) &amp; 4h Crypto (1-3d) · 3-Stage Monotonic Trailing SL &amp; 100% Trailing TP Default</span>
+          </div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <button type="button" class="pill-btn sig-class-btn active" data-ac="ALL">All (26)</button>
+            <button type="button" class="pill-btn sig-class-btn" data-ac="EQUITY">Equities</button>
+            <button type="button" class="pill-btn sig-class-btn" data-ac="CRYPTO">Crypto</button>
+            <span class="text-slate-700">|</span>
+            <button type="button" class="pill-btn sig-side-btn active" data-sf="ALL">All</button>
+            <button type="button" class="pill-btn sig-side-btn" data-sf="BUY">BUY</button>
+            <button type="button" class="pill-btn sig-side-btn" data-sf="SELL">SELL</button>
+            <button type="button" onclick="loadSignalsFeed(true)" class="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold">Scan 26</button>
+          </div>
+        </div>
+
+        <!-- Mobile Cards (< md) -->
+        <div id="signals-mobile-cards" class="md:hidden space-y-2.5">
+          <!-- Dynamically populated -->
+        </div>
+
+        <!-- Desktop Table (>= md) -->
+        <div class="hidden md:block overflow-x-auto max-h-[420px] overflow-y-auto">
+          <table class="w-full min-w-[920px] text-left text-xs">
+            <thead class="sticky top-0 bg-slate-900/95">
+              <tr class="border-b border-slate-800 text-[10px] text-slate-500 uppercase font-semibold">
+                <th class="py-2 pr-3">Asset / Horizon</th>
+                <th class="py-2 px-2">Signal</th>
+                <th class="py-2 px-2 text-right">Entry (USD)</th>
+                <th class="py-2 px-2 text-right">Trailing SL</th>
+                <th class="py-2 px-2 text-right">TP1 (Trail Arm)</th>
+                <th class="py-2 px-2 text-right">TP2 (Runner)</th>
+                <th class="py-2 px-2 text-right">R:R / EV</th>
+                <th class="py-2 px-3">Trailing Rule</th>
+                <th class="py-2 pl-2 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="signals-table-body" class="divide-y divide-slate-800/60 font-mono">
+              <!-- Dynamically populated -->
+            </tbody>
+          </table>
+        </div>
       </div>
 
     </div>
@@ -1255,7 +1357,7 @@
   <!-- Footer -->
   <footer class="border-t border-slate-800/80 bg-slate-950 py-3 text-center text-xs text-slate-500">
     <div class="max-w-[1720px] mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-1">
-      <span>TradeSense v8.2 · WS Predict &amp; Denoised USD Quant Sandbox (Simulation Only)</span>
+      <span>TradeSense v9.0 · 26-Symbol Long-Only Signals, Trailing Risk &amp; WS Predict Sandbox</span>
       <span class="text-[11px]">Single Permanent Gateway · No Real Wealthsimple API Connection</span>
     </div>
   </footer>

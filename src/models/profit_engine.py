@@ -32,7 +32,9 @@ TORONTO_TZ = ZoneInfo("America/Toronto")
 TOP_WEALTHSIMPLE_BASKET = [
     "BTC-USD", "ETH-USD", "SOL-USD",
     "SPY", "QQQ", "IBIT",
-    "NVDA", "AAPL", "MSFT", "TSLA", "AMD", "PLTR", "COIN",
+    "NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META",
+    "AVGO", "MU", "MRVL", "NBIS", "SPCX", "ANT",
+    "TSLA", "AMD", "PLTR", "COIN",
     "SHOP.TO", "RY.TO", "CLS.TO", "VFV.TO",
 ]
 
@@ -223,7 +225,7 @@ class PositionRiskSizer:
 # 3. Trailing Stop Ratchet Engine
 # ─────────────────────────────────────────────────────────────────────────────
 class TrailingStopRatchet:
-    """Computes dynamic Breakeven Locks and Chandelier Trailing Stops for open positions."""
+    """Computes strictly monotonic 3-stage Breakeven Locks & Trailing Profit Stops."""
 
     @classmethod
     def evaluate_stop(
@@ -234,44 +236,118 @@ class TrailingStopRatchet:
         target_price: float,
         round_trip_fee_pct: float = 0.08,
         atr: Optional[float] = None,
+        *,
+        peak_price: Optional[float] = None,
+        prev_stop_price: Optional[float] = None,
+        tp1_price: Optional[float] = None,
+        tp2_price: Optional[float] = None,
+        tp1_hit: bool = False,
+        trailing_mode: str = "SINGLE_LOT_TRAIL",
+        callback_pct: Optional[float] = None,
+        is_crypto: bool = False,
     ) -> Dict[str, Any]:
         """
-        Determines whether the stop should ratchet to Breakeven or trail dynamically.
+        Determines monotonic 3-stage stop ratchet using high-water mark (peak_price):
+          1. INITIAL          : Hard stop-loss floor (0R to < +1.0R)
+          2. BREAKEVEN_LOCK   : Entry + round-trip fees + 0.10% buffer (armed at >= +1.0R)
+          3. TRAILING_PROFIT  : Dynamic Chandelier / callback trail behind peak once TP1 is hit
         """
         if entry_price <= 0 or current_price <= 0:
-            return {"stop_price": initial_stop_price, "status": "INITIAL", "desc": "Standard initial stop", "is_breakeven_locked": False}
-
-        target_dist = target_price - entry_price
-        gain = current_price - entry_price
-        breakeven_price = round(entry_price * (1.0 + (round_trip_fee_pct / 100.0)), 4)
-
-        # 80%+ Target reached -> Chandelier Trailing Stop
-        if target_dist > 0 and gain >= 0.80 * target_dist:
-            vol_buffer = (atr * 1.2) if (atr and atr > 0) else (current_price * 0.015)
-            chandelier_stop = round(current_price - vol_buffer, 4)
-            active_stop = max(breakeven_price, chandelier_stop, initial_stop_price)
+            floor = float(prev_stop_price or initial_stop_price)
             return {
-                "stop_price": active_stop,
-                "status": "CHANDELIER_RUNNER",
-                "desc": f"🎯 80%+ Target reached! Trailing runner locked at ${active_stop:,.2f}",
-                "is_breakeven_locked": True,
+                "stop_price": round(floor, 4),
+                "status": "INITIAL",
+                "stage": "INITIAL",
+                "desc": "Standard initial stop",
+                "is_breakeven_locked": False,
+                "peak_price": float(peak_price or entry_price),
+                "tp1_hit": bool(tp1_hit),
+                "scale_out_tp1_now": False,
+                "locked_profit_pct": 0.0,
+                "trail_distance_pct": 0.0,
             }
 
-        # 50%+ Target reached -> Risk-Free Breakeven Lock
-        if target_dist > 0 and gain >= 0.50 * target_dist:
-            active_stop = max(breakeven_price, initial_stop_price)
+        floor_stop = max(float(initial_stop_price), float(prev_stop_price or initial_stop_price))
+        new_peak = max(float(entry_price), float(peak_price or entry_price), float(current_price))
+
+        risk_dist = max(entry_price - initial_stop_price, entry_price * 0.005)
+        be_trigger = entry_price + risk_dist  # +1.0R
+        be_stop = round(entry_price * (1.0 + (round_trip_fee_pct / 100.0) + 0.001), 4)
+
+        tp1 = float(tp1_price) if (tp1_price and tp1_price > entry_price) else float(target_price)
+        tp2 = float(tp2_price) if (tp2_price and tp2_price > tp1) else (entry_price + max(2.8 * risk_dist, (tp1 - entry_price) * 1.5))
+
+        mode_norm = (trailing_mode or "SINGLE_LOT_TRAIL").upper().strip()
+        cb_pct = float(callback_pct) if callback_pct is not None else (0.0275 if is_crypto else 0.015)
+        atr_val = float(atr) if (atr and atr > 0) else (current_price * (0.022 if is_crypto else 0.014))
+
+        hit_tp1_now = (not tp1_hit) and (new_peak >= tp1) and (tp1 > entry_price)
+        tp1_reached = bool(tp1_hit) or (tp1 > entry_price and new_peak >= tp1)
+
+        if tp1_reached:
+            scale_out_now = hit_tp1_now and (mode_norm == "HYBRID_SCALE_OUT")
+            if new_peak >= tp2:
+                stage = "TRAILING_PROFIT_TP2"
+                trail_buf = (
+                    min(new_peak * cb_pct, 1.0 * atr_val)
+                    if mode_norm == "SINGLE_LOT_TRAIL"
+                    else (1.0 * atr_val)
+                )
+            else:
+                stage = "TRAILING_PROFIT_TP1"
+                trail_buf = (
+                    max(new_peak * cb_pct, 1.2 * atr_val)
+                    if mode_norm == "SINGLE_LOT_TRAIL"
+                    else (1.5 * atr_val)
+                )
+
+            cand_stop = new_peak - max(trail_buf, entry_price * 0.004)
+            active_stop = round(max(floor_stop, be_stop, cand_stop), 4)
+            locked_pct = ((active_stop - entry_price) / entry_price) * 100.0
+            trail_pct = ((new_peak - active_stop) / max(new_peak, 1e-6)) * 100.0
+            return {
+                "stop_price": active_stop,
+                "status": "CHANDELIER_RUNNER" if mode_norm == "HYBRID_SCALE_OUT" else "TRAILING_PROFIT",
+                "stage": stage,
+                "desc": f"Trailing Profit ({stage.replace('TRAILING_PROFIT_', '')}): locked {locked_pct:+.1f}% @ ${active_stop:,.2f}",
+                "is_breakeven_locked": True,
+                "peak_price": round(new_peak, 4),
+                "tp1_hit": True,
+                "scale_out_tp1_now": scale_out_now,
+                "locked_profit_pct": round(locked_pct, 2),
+                "trail_distance_pct": round(trail_pct, 2),
+            }
+
+        # Fallback: also allow legacy 50%+ target rule if initial_stop wasn't tighter than 2x target
+        half_target_trigger = entry_price + 0.50 * max(tp1 - entry_price, 0.0)
+        if new_peak >= min(be_trigger, half_target_trigger if tp1 > entry_price else be_trigger):
+            active_stop = round(max(floor_stop, be_stop), 4)
+            locked_pct = ((active_stop - entry_price) / entry_price) * 100.0
             return {
                 "stop_price": active_stop,
                 "status": "BREAKEVEN_LOCKED",
-                "desc": f"🛡️ Risk-Free Breakeven locked at ${active_stop:,.2f} (covers WS fees)",
+                "stage": "BREAKEVEN_LOCK",
+                "desc": f"Breakeven Lock (+1R reached): SL raised to ${active_stop:,.2f}",
                 "is_breakeven_locked": True,
+                "peak_price": round(new_peak, 4),
+                "tp1_hit": False,
+                "scale_out_tp1_now": False,
+                "locked_profit_pct": round(locked_pct, 2),
+                "trail_distance_pct": round(((new_peak - active_stop) / max(new_peak, 1e-6)) * 100.0, 2),
             }
 
+        active_stop = round(floor_stop, 4)
         return {
-            "stop_price": initial_stop_price,
+            "stop_price": active_stop,
             "status": "INITIAL",
-            "desc": f"Initial stop at ${initial_stop_price:,.2f}",
+            "stage": "INITIAL",
+            "desc": f"Initial stop @ ${active_stop:,.2f}",
             "is_breakeven_locked": False,
+            "peak_price": round(new_peak, 4),
+            "tp1_hit": False,
+            "scale_out_tp1_now": False,
+            "locked_profit_pct": round(((active_stop - entry_price) / entry_price) * 100.0, 2),
+            "trail_distance_pct": round(((new_peak - active_stop) / max(new_peak, 1e-6)) * 100.0, 2),
         }
 
 

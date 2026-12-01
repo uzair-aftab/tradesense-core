@@ -38,6 +38,7 @@ from src.models.prediction_bot import prediction_bot_engine
 from src.models.prediction_engine import EventProbabilityModel, PredictionAlphaScanner
 from src.models.profit_engine import AlphaScanner, MarketHoursGuard, PositionRiskSizer, TrailingStopRatchet
 from src.models.regime import RegimeClassifier
+from src.models.signal_engine import SwingSignalEngine
 from src.models.virtual_bot import virtual_bot_engine
 from src.utils.health import health_check
 from src.utils.logger import get_logger
@@ -355,7 +356,7 @@ async def get_workspace(
     # 3. Ingest OHLCV bars and standardize pricing to USD everywhere
     fx = _get_live_fx()
     tf = prof.active_timeframe
-    lookback = "60d" if tf == "1h" else ("15d" if tf == "15m" else "1y")
+    lookback = "90d" if tf == "4h" else ("60d" if tf == "1h" else ("15d" if tf == "15m" else "1y"))
     df = DataLake().pipeline(sym, timeframe=tf, lookback=lookback, include_sentiment=False, normalise=False)
 
     if df is None or len(df) < 25:
@@ -512,7 +513,21 @@ async def get_workspace(
         starting_cad=10000.0,
     )
 
-    # 8. Active open position for this ticker if any
+    # 8. Active open position for this ticker & all open trailing positions
+    held_tickers_set = {str(p["ticker"]).upper() for p in open_pos}
+    trade_sig_obj = await asyncio.to_thread(
+        SwingSignalEngine.generate_signal,
+        sym,
+        timeframe="AUTO",
+        trailing_mode="SINGLE_LOT_TRAIL",
+        held_tickers=held_tickers_set,
+        ws_tier=prof.ws_tier,
+        usd_account_active=prof.usd_account_active,
+        fx_usd_cad=fx,
+        df_override=df if (primary_asset.currency == "USD" and tf in ("1d", "4h")) else None,
+    )
+    trade_signal_dict = trade_sig_obj.to_dict() if trade_sig_obj else None
+
     active_virtual_pos = next((p for p in open_pos if p["ticker"] in (sym, exec_asset.symbol)), None)
     active_pos_dict = None
     if active_virtual_pos:
@@ -521,12 +536,21 @@ async def get_workspace(
         pos_mark = curr_price if active_virtual_pos["ticker"] == sym else exec_price
         unrealized_cad = (pos_mark - pos_entry) * pos_qty
         unrealized_pct = ((pos_mark - pos_entry) / max(pos_entry, 1e-4)) * 100.0
+        pos_is_crypto = primary_asset.category == "CRYPTO"
 
         ratchet_info = TrailingStopRatchet.evaluate_stop(
             entry_price=pos_entry,
             current_price=pos_mark,
             initial_stop_price=float(active_virtual_pos["stop_p10"]),
             target_price=float(active_virtual_pos["target_p90"]),
+            atr=float(active_virtual_pos.get("atr_entry") or 0.0) or None,
+            peak_price=float(active_virtual_pos.get("peak_price") or pos_entry),
+            prev_stop_price=float(active_virtual_pos.get("active_stop_price") or active_virtual_pos["stop_p10"]),
+            tp1_price=float(active_virtual_pos.get("tp1_price") or active_virtual_pos["predicted_p50"]),
+            tp2_price=float(active_virtual_pos.get("tp2_price") or active_virtual_pos["target_p90"]),
+            tp1_hit=bool(active_virtual_pos.get("tp1_hit", 0)),
+            trailing_mode=str(active_virtual_pos.get("trailing_mode") or "SINGLE_LOT_TRAIL"),
+            is_crypto=pos_is_crypto,
         )
 
         active_pos_dict = {
@@ -536,11 +560,42 @@ async def get_workspace(
             "entry_price": pos_entry,
             "current_price": pos_mark,
             "stop_p10": ratchet_info["stop_price"],
+            "active_stop_price": ratchet_info["stop_price"],
+            "peak_price": ratchet_info["peak_price"],
+            "tp1_price": float(active_virtual_pos.get("tp1_price") or active_virtual_pos["predicted_p50"]),
+            "tp2_price": float(active_virtual_pos.get("tp2_price") or active_virtual_pos["target_p90"]),
             "target_p90": float(active_virtual_pos["target_p90"]),
+            "trailing_stage": ratchet_info.get("stage", active_virtual_pos.get("trailing_stage", "INITIAL")),
+            "trailing_mode": str(active_virtual_pos.get("trailing_mode") or "SINGLE_LOT_TRAIL"),
+            "tp1_hit": bool(active_virtual_pos.get("tp1_hit", 0)),
             "unrealized_pnl_cad": round(unrealized_cad, 2),
             "unrealized_pnl_pct": round(unrealized_pct, 2),
             "stop_status_desc": ratchet_info["desc"],
         }
+
+    all_open_views = []
+    for p in open_pos:
+        e_p = float(p["entry_price"])
+        c_p = float(p["current_price"])
+        q_p = float(p["quantity"])
+        un_usd = (c_p - e_p) * q_p
+        un_pct = ((c_p - e_p) / max(e_p, 1e-4)) * 100.0
+        all_open_views.append({
+            "ticker": p["ticker"],
+            "ws_symbol": p["ws_symbol"],
+            "quantity": round(q_p, 4),
+            "entry_price": round(e_p, 4),
+            "current_price": round(c_p, 4),
+            "active_stop_price": round(float(p.get("active_stop_price") or p["stop_p10"]), 4),
+            "peak_price": round(float(p.get("peak_price") or max(e_p, c_p)), 4),
+            "tp1_price": round(float(p.get("tp1_price") or p["predicted_p50"]), 4),
+            "tp2_price": round(float(p.get("tp2_price") or p["target_p90"]), 4),
+            "trailing_stage": str(p.get("trailing_stage") or "INITIAL"),
+            "trailing_mode": str(p.get("trailing_mode") or "SINGLE_LOT_TRAIL"),
+            "tp1_hit": bool(p.get("tp1_hit", 0)),
+            "unrealized_pnl_usd": round(un_usd, 2),
+            "unrealized_pnl_pct": round(un_pct, 2),
+        })
 
     return {
         "symbol": primary_asset.symbol,
@@ -570,6 +625,7 @@ async def get_workspace(
             "p90": cons_p90,
             "conformal_pad_pct": zoo_res.get("conformal_pad_pct", 1.8),
         },
+        "trade_signal": trade_signal_dict,
         "forecast_cone": {
             "path": forecast_path,
         },
@@ -593,21 +649,63 @@ async def get_workspace(
             "virtual_cash_cad": round(virtual_cash, 2),
             "total_equity_cad": round(total_equity, 2),
             "active_position": active_pos_dict,
+            "all_open_positions": all_open_views,
+            "bot_status": virtual_bot_engine.get_bot_status(prof.profile_id),
             "efficiency_summary": efficiency_summary.to_dict(),
         },
     }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 7. Alpha Scanner & News Wire Endpoints
+# 7. Alpha Scanner, v9 Signals Feed & News Wire Endpoints
 # ─────────────────────────────────────────────────────────────────────────────
+@app.get("/api/signals/feed")
+async def get_signals_feed(
+    asset_class: str = "ALL",
+    signal: str = "ALL",
+    timeframe: str = "AUTO",
+    trailing_mode: str = "SINGLE_LOT_TRAIL",
+    force: bool = False,
+    prof: UserProfile = Depends(get_current_profile),
+):
+    fx = _get_live_fx()
+    open_pos = db_manager.get_virtual_positions(prof.profile_id)
+    held_set = {str(p["ticker"]).upper() for p in open_pos}
+    signals = await asyncio.to_thread(
+        SwingSignalEngine.scan_universe,
+        asset_class=asset_class,
+        signal_filter=signal,
+        timeframe=timeframe,
+        trailing_mode=trailing_mode,
+        held_tickers=held_set,
+        force_refresh=force,
+        fx_usd_cad=fx,
+    )
+    buy_cnt = sum(1 for s in signals if s["signal"] in ("BUY", "STRONG_BUY"))
+    sell_cnt = sum(1 for s in signals if s["signal"] == "SELL")
+    wait_cnt = sum(1 for s in signals if s["signal"] == "WAIT")
+    return {
+        "signals": signals,
+        "summary_counts": {
+            "total": len(signals),
+            "buy": buy_cnt,
+            "sell": sell_cnt,
+            "wait": wait_cnt,
+        },
+        "bot_status": virtual_bot_engine.get_bot_status(prof.profile_id),
+        "display_currency": "USD",
+        "fx_usd_cad": round(fx, 4),
+    }
+
+
 @app.get("/api/scanner")
 async def get_scanner_opportunities(
     force: bool = False,
     prof: UserProfile = Depends(get_current_profile),
 ):
     fx = _get_live_fx()
-    opps = AlphaScanner.scan_opportunities(
+    opps = await asyncio.to_thread(
+        AlphaScanner.scan_opportunities,
         force_refresh=force,
         ws_tier=prof.ws_tier,
         usd_account_active=prof.usd_account_active,
@@ -625,7 +723,7 @@ async def get_scanner_opportunities(
         opp_dicts.append(od)
 
     intel = MarketIntelligenceEngine()
-    intel_rep = intel.get_asset_intelligence(prof.active_symbol)
+    intel_rep = await asyncio.to_thread(intel.get_asset_intelligence, prof.active_symbol)
     articles = [
         {"title": a.title, "source": getattr(a, "publisher", "Wire"), "url": a.url, "catalyst": a.catalyst_tag}
         for a in (intel_rep.articles or [])
@@ -675,6 +773,60 @@ async def execute_paper_buy_endpoint(
         use_proxy=payload.use_proxy,
     )
     return res
+
+
+class PaperSignalRequest(BaseModel):
+    symbol: str
+    capital_usd: Optional[float] = Field(None, ge=50.0, le=50000.0)
+    trailing_mode: str = "SINGLE_LOT_TRAIL"
+    timeframe: str = "AUTO"
+
+
+@app.post("/api/bot/paper-signal")
+async def execute_paper_signal_endpoint(
+    payload: PaperSignalRequest,
+    prof: UserProfile = Depends(get_current_profile),
+):
+    fx = _get_live_fx()
+    open_pos = db_manager.get_virtual_positions(prof.profile_id)
+    held_set = {str(p["ticker"]).upper() for p in open_pos}
+    sig = await asyncio.to_thread(
+        SwingSignalEngine.generate_signal,
+        payload.symbol,
+        timeframe=payload.timeframe,
+        trailing_mode=payload.trailing_mode,
+        held_tickers=held_set,
+        ws_tier=prof.ws_tier,
+        usd_account_active=prof.usd_account_active,
+        fx_usd_cad=fx,
+    )
+    if not sig:
+        return {"status": "ERROR", "message": f"Unable to compute signal for {payload.symbol}."}
+    sig_dict = sig.to_dict()
+    if sig.signal == "SELL":
+        if sig.symbol.upper() in held_set:
+            return virtual_bot_engine.execute_paper_close(prof.profile_id, sig.symbol, exit_reason="SELL_SIGNAL_EXIT", fx_usd_cad=fx)
+        return {"status": "ERROR", "message": f"Long-only mode: {sig.symbol} signal is SELL (Stay Cash) and no long is open."}
+    return virtual_bot_engine.execute_paper_signal(
+        user_id=prof.profile_id,
+        signal=sig_dict,
+        capital_usd=payload.capital_usd,
+        trailing_mode=payload.trailing_mode,
+    )
+
+
+@app.post("/api/bot/run-cycle")
+async def trigger_swing_bot_cycle(prof: UserProfile = Depends(get_current_profile)):
+    summary = await asyncio.to_thread(virtual_bot_engine.run_autonomous_bot_cycle)
+    open_pos = db_manager.get_virtual_positions(prof.profile_id)
+    acct = db_manager.get_or_create_virtual_account(prof.profile_id)
+    return {
+        "status": "SUCCESS",
+        "cycle": summary,
+        "bot_status": virtual_bot_engine.get_bot_status(prof.profile_id),
+        "virtual_cash_usd": round(float(acct["virtual_cash_cad"]), 2),
+        "open_positions": open_pos,
+    }
 
 
 class PaperCloseRequest(BaseModel):
@@ -805,7 +957,13 @@ async def get_portfolios(prof: UserProfile = Depends(get_current_profile)):
             "entry_price": entry,
             "current_price": curr,
             "stop_p10": float(pos["stop_p10"]),
+            "active_stop_price": float(pos.get("active_stop_price") or pos["stop_p10"]),
+            "peak_price": float(pos.get("peak_price") or max(entry, curr)),
+            "tp1_price": float(pos.get("tp1_price") or pos["predicted_p50"]),
+            "tp2_price": float(pos.get("tp2_price") or pos["target_p90"]),
             "target_p90": float(pos["target_p90"]),
+            "trailing_stage": str(pos.get("trailing_stage") or "INITIAL"),
+            "trailing_mode": str(pos.get("trailing_mode") or "SINGLE_LOT_TRAIL"),
             "unrealized_pnl_cad": round(pnl, 2),
             "unrealized_pnl_pct": round(pct, 2),
         })
