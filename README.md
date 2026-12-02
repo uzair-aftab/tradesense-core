@@ -1,120 +1,79 @@
-# TradeSense v8 — Institutional Quantitative & Wealthsimple Predict Terminal
+# TradeSense v10.0 — Long-Only Equities & Crypto Signals + Forward Paper Simulation
 
-> **Institutional Wealthsimple Alpha, GPU FinBERT & Prediction Markets Platform** — Fast Slate-950 financial terminal combining an 8-Model PyTorch ML/DL Quant Zoo (Stocks, ETFs, CDRs, Crypto) with live **GPU `ProsusAI/finbert` + Finnhub Macro Intelligence** and a full **Wealthsimple Predict (Kalshi) Paper Trading Sandbox & Alpha Scanner**.
+> Focused financial signals and paper trading platform across **26 US/TSX Equities and Cryptocurrencies (USD)** — delivering strict **long-only `BUY` / `SELL` / `WAIT` signals**, **3-stage monotonic trailing stop-losses**, **`TP1` / `TP2` profit brackets**, **1-year zero-lookahead walk-forward validation (`+21.57%`)**, and an **autonomous 60-second forward paper trading simulator (`$10,000 USD`)**.
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688.svg)](https://fastapi.tiangolo.com/)
-[![PyTorch CUDA](https://img.shields.io/badge/PyTorch-CUDA%20Accelerated-green.svg)](https://pytorch.org/)
-[![FinBERT GPU](https://img.shields.io/badge/FinBERT-RTX%204070%20CUDA-purple.svg)](https://huggingface.co/ProsusAI/finbert)
 [![TradingView](https://img.shields.io/badge/TradingView-Lightweight%20Charts%20v4-131722.svg)](https://www.tradingview.com/HTML5-stock-forex-bitcoin-charting-library/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 ---
 
-## 🌐 Single Permanent Gateway (Share With Friends)
+## Core Mission & Verified Strategy Rules
 
-Access the live terminal from anywhere in the world using one permanent link:
+1. **Strict Long-Only (Zero Short Selling)**:
+   - `STRONG_BUY` / `BUY`: Enter long at limit price with ATR/conformal bracket.
+   - `SELL`: Exit open long position or **stay in cash** (Bear-Trend Cash Lock).
+   - `WAIT`: Regime chop or sub-hurdle edge — stay sidelined to avoid fee churn.
+2. **26-Symbol Equities & Crypto Watchlist**:
+   - **Equities (`1D`, 5–15 trading days; new IPOs auto-`1h`)**: `SPY`, `QQQ`, `IBIT`, `NVDA`, `AAPL`, `MSFT`, `AMZN`, `GOOGL`, `META`, `AVGO`, `MU`, `MRVL`, `NBIS`, `SPCX`, `ANT`, `TSLA`, `AMD`, `PLTR`, `COIN`, `SHOP.TO`, `RY.TO`, `CLS.TO`, `VFV.TO`.
+   - **Crypto (`4h`, 1–3 days)**: `BTC-USD`, `ETH-USD`, `SOL-USD`.
+3. **3-Stage Monotonic Trailing Risk & Profit Taking**:
+   - **Stage 1 (`INITIAL`)**: Hard ATR + Split Conformal stop-loss (`1.5× ATR` Equities / `1.8× ATR` Crypto).
+   - **Stage 2 (`BREAKEVEN_LOCK` at `+1.0R`)**: Raises stop to `entry + round-trip fees + 0.10%` buffer (strictly monotonic upward).
+   - **Stage 3 (`TRAILING_PROFIT` past `TP1 >= 1.6R` & `TP2 >= 2.8R`)**:
+     - **`SINGLE_LOT_TRAIL` (Default `100% Trailing TP`)**: +21.57% in 1-yr walk-forward backtest (Sharpe `1.22`, MaxDD `-9.71%`, Profit Factor `1.47` vs `SPY +9.81%`).
+     - **`HYBRID_SCALE_OUT` (Optional Toggle)**: Takes 50% profit at `TP1` and trails the 50% runner behind Chandelier peaks.
+4. **Forward Paper Simulation (`$10,000 USD` per profile)**:
+   - Marks all open positions every 60s and auto-enters top `BUY` signals up to 6 concurrent positions (`1.5%` risk per trade, `6.0%` portfolio heat cap).
+   - Clean `ExecutionAdapter` seam ready for regulated Canadian/Ontario broker APIs (`IBKR Canada` for equities, `Kraken / NDAX` for crypto).
+
+---
+
+## Permanent Gateway URL
+
 ```
 https://uzair-aftab.github.io/tradesense-gateway/
 ```
-- **Zero URL clutter**: Passwordless cookie-based authentication via `tradesense_session` (HMAC-SHA256, 90-day persistence).
-- **One-click account switching**: Isolated virtual portfolios & `$500 USD` Predict Sandboxes for **Uzair** and **Waleed**, plus `+ Create New Account`.
-- **Dynamic Gist Synchronization**: Launching `start_public_server.bat` starts the Cloudflare Quick Tunnel and updates the dedicated GitHub Gist (`950ecdcb5db925cc7d5323908c45ec27`) automatically.
 
 ---
 
-## 🚀 Key Capabilities
+## Quickstart & Testing
 
-### 1. GPU FinBERT + Finnhub Live Macro & Equities Wire (New in v8)
-- **Local CUDA Transformer Scoring (`ProsusAI/finbert`)**: Runs tri-class `(positive, negative, neutral)` transformer inference in fp16 on RTX 4070 with SHA-256 headline caching and automatic VADER fallback.
-- **Rate-Limited Finnhub REST v1 Client**: Pulls live market news (`general`, `forex`, `crypto`), symbol-mapped company news, and upcoming corporate earnings calendars (`/calendar/earnings`) cleanly within the free-tier 60 calls/min budget.
-- **Polarity-Aware Macro Mapping**: Resolves semantic inversions on central-bank and inflation contracts (e.g., *"Hot CPI keeps Fed hawkish"* boosts **Fed Hike/Hold** contracts and lowers **Fed Cut** contracts).
-
-### 2. Wealthsimple Predict (Kalshi) Simulator & Alpha Scanner (New in v8)
-- **Live Kalshi v2 Public Feed**: Connects directly to Kalshi's unauthenticated public REST v2 (`*_dollars` / `*_fp` fixed-point schema), filtered to CIRO-permitted Canadian categories (**Economics**, **Financials**, **Climate & Weather** — zero sports/politics).
-- **Macro Event Countdown Strip**: Tracks live schedules for **FOMC Fed Decisions**, **Bank of Canada**, **US CPI/PCE**, **Non-Farm Payrolls**, **GDP**, and corporate earnings.
-- **Exact Fee & Micro-Stake Kelly Sizing**: Implements Kalshi's variable taker fee `ceil(100 * 0.07 * C * P * (1 - P)) / 100`, Bayesian log-odds fair probability estimation, TradingView probability charts (`0c–100c`), and `$1` / `$5` / `$10` / `$25` / `$50` micro-stake tickets.
-- **Dedicated `$500 USD` Virtual Predict Sandbox**: Supplies the missing practice account for Wealthsimple Predict — supports fractional YES/NO fills, live mark-to-market early exits, `$1.00`/`$0.00` auto-settlement, optional `$5` Auto-Pilot (`>= +4%` Net EV), **AI vs. Market Brier Score calibration**, and 1-click Copy Tickets.
-
-### 3. Institutional Slate-950 Terminal & 8-Model ML/DL Quant Zoo
-- **TradingView Lightweight Charts v4**: Hardware-accelerated canvas with zero-latency zoom (`+`, `−`, `Reset`), windows (`30B–All`), horizons (`3B–20B`), and technical overlays (`EMA 9/21`, `VWAP`, `Bollinger Bands`, `S/R`, `Forecast Cone`).
-- **8-Model Quant Zoo + Split Conformal CQR**: Evaluates `Attention-BiLSTM`, `Dilated TCN-ResNet`, `Multi-Head Transformer`, `XGBoost Quantile`, `ExtraTrees + HistGBDT`, `RBF-SVR + Bayesian Ridge`, `Kalman-GARCH`, and `NLP Catalyst Flow` with embargoed walk-forward validation ($p_{10} \le p_{50} \le p_{90}$).
-- **Wealthsimple CAD Proxy Routing**: Automatically routes crypto signals to `$0`-commission TSX spot ETFs (`BTC-CAD` -> `BTCC.TO`, `ETH-CAD` -> `ETHX-B.TO`, `SOL-CAD` -> `SOLQ.TO`), slashing round-trip friction from 4.10% down to 0.08% inside TFSAs.
-
----
-
-## 🛠️ Quickstart
-
-### Local Development
 ```powershell
-# Activate virtual environment
-.\TradeSense\Scripts\Activate.ps1
-
-# Run TradeSense terminal locally on http://127.0.0.1:8010
+# Run local FastAPI server on http://127.0.0.1:8010
 python run.py
-```
 
-### Public Gateway Launcher
-```cmd
-start_public_server.bat
-```
+# Run server + Cloudflare tunnel synced to gateway
+python start_public_server.py
 
-### Running Complete Test Suite
-```powershell
-pytest tests/test_tradesense_v7.py tests/test_predictions_v8.py -v
+# Run verification test suite
+pytest tests/ -v
 ```
 
 ---
 
-## 📁 Repository Architecture
+## Repository Structure
 
 ```
-TradeSense/
-├── bin/
-│   └── cloudflared.exe             # Official Cloudflare tunnel binary
-├── data/
-│   ├── tradesense.db               # SQLite WAL database (Equity + Predict ledgers)
-│   └── friendly_urls.json          # Dedicated Gist ID and gateway config
-├── scripts/
-│   └── setup_gateway.py            # GitHub Pages & Gist provisioning script
+Trading/
 ├── src/
-│   ├── config.py                   # Env config (FINNHUB_API_KEY, optional FRED_API_KEY)
 │   ├── data/
-│   │   ├── data_feed.py            # DataLake (OHLCV caching, whale tracker, features)
-│   │   ├── database.py             # DatabaseManager (Equity/Crypto + Predict tables)
-│   │   ├── finbert_engine.py       # CUDA ProsusAI/finbert + macro polarity mapping
-│   │   ├── finnhub_client.py       # Rate-limited Finnhub v1 + optional FRED hook
-│   │   ├── market_intel.py         # Asset & macro topic news fusion + FinBERT batching
-│   │   ├── prediction_feed.py      # Kalshi v2 fixed-point feed, orderbook & macro calendar
-│   │   ├── profiles.py             # Multi-user profile management
-│   │   └── ws_catalog.py           # Wealthsimple fee schedules & CAD proxy registry
+│   │   ├── data_feed.py              # OHLCV ingestion (1D / causal 4h / 1h / 15m) & live USD/CAD FX
+│   │   ├── database.py               # SQLite WAL persistence (profiles, virtual accounts, trailing positions, ledger)
+│   │   ├── profiles.py               # Passwordless multi-profile switcher (Uzair, Waleed)
+│   │   ├── ws_catalog.py             # Curated 26-symbol Equities & Crypto metadata
+│   │   └── backtest_1yr_baseline.json# Verified 1-year walk-forward benchmark (26 symbols)
 │   ├── models/
-│   │   ├── model_zoo.py            # 8-Model ML/DL Quant Zoo & Split Conformal CQR
-│   │   ├── prediction_engine.py    # Binary Bayesian EV, Kalshi fee math & micro-Kelly
-│   │   ├── prediction_bot.py       # $500 USD Predict Sandbox, Auto-Pilot & Brier auditor
-│   │   ├── profit_engine.py        # AlphaScanner, PositionRiskSizer, TrailingStopRatchet
-│   │   └── virtual_bot.py          # Autonomous equity/crypto paper execution engine
+│   │   ├── model_zoo.py              # Causal MAD+Kalman denoiser + 8-model ensemble & Split Conformal CQR
+│   │   ├── regime.py                 # BULL_TREND / RANGING_CHOP / BEAR_TREND Cash Lock classifier
+│   │   ├── profit_engine.py          # MarketHoursGuard, PositionRiskSizer, Monotonic TrailingStopRatchet
+│   │   ├── signal_engine.py          # 26-symbol long-only SwingSignalEngine (1D equities, 4h crypto, 1h IPO fallback)
+│   │   ├── execution_adapter.py      # PaperExecutionAdapter + IBKR/Kraken automation seam
+│   │   └── virtual_bot.py            # Pure-USD autonomous 60s forward paper simulation engine
 │   └── web/
-│       ├── auth_cookie.py          # HMAC-SHA256 cookie session manager
-│       ├── server.py               # FastAPI server (port 8010, 60s dual bot loop)
-│       ├── static/js/
-│       │   ├── app.js              # Tabs 1–3 controller
-│       │   └── predictions.js      # Tab 4 Wealthsimple Predict & FinBERT controller
-│       └── templates/
-│           ├── login.html          # 1-Click passwordless account portal
-│           └── index.html          # 4-Tab institutional financial terminal
-├── tests/
-│   ├── test_tradesense_v7.py       # Core ML/DL Quant Zoo & REST suite
-│   └── test_predictions_v8.py      # FinBERT, Finnhub, Kalshi & Predict Sandbox suite
-├── run.bat / run.py                # Local launchers
-├── start_public_server.bat / .py   # Public gateway launchers
-└── requirements.txt                # Pinned dependencies
+│       ├── server.py                 # Streamlined v10 FastAPI backend
+│       ├── templates/                # Clean Slate-950 login.html & index.html (3 tabs)
+│       └── static/js/app.js          # v10 frontend controller
+├── tests/                            # Core verification tests
+└── archive/v8_legacy/                # Safely archived legacy WS Predict, FinBERT, QuantLab & scanner modules
 ```
-
----
-
-## 🔒 Security & Privacy
-
-- **Zero Unofficial Broker Scraping**: Wealthsimple has no public trading API; TradeSense respects Terms of Service via a simulated `PaperKalshiAdapter` seam + 1-click Copy Tickets.
-- **Public Gateway**: `uzair-aftab/tradesense-gateway` contains only the client-side redirector (`index.html`).
-- **Signed Cookies**: Sessions are signed locally with HMAC-SHA256 (`tradesense_session`).

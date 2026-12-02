@@ -29,6 +29,7 @@ Usage
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,31 @@ logger = get_logger("hfp.data_feed")
 # ---------------------------------------------------------------------------
 Timeframe = Literal["1m", "5m", "15m", "1h", "4h", "1d"]
 OHLCV_COLS = ["Open", "High", "Low", "Close", "Volume"]
+
+_FX_LOCK = threading.Lock()
+_FX_CACHE: Tuple[float, float] = (0.0, 1.39)
+
+
+def get_usd_cad_fx(default: float = 1.39) -> float:
+    """Return cached live USD/CAD FX rate (15-min TTL) with safe fallback."""
+    global _FX_CACHE
+    now = time.time()
+    with _FX_LOCK:
+        ts, val = _FX_CACHE
+        if ts > 0 and (now - ts) < 900.0 and val > 0.5:
+            return val
+    fx = default
+    try:
+        hist = yf.Ticker("CAD=X").history(period="5d", interval="1d")
+        if hist is not None and not hist.empty and "Close" in hist.columns:
+            cand = float(hist["Close"].dropna().iloc[-1])
+            if np.isfinite(cand) and 0.5 < cand < 5.0:
+                fx = round(cand, 4)
+    except Exception:
+        pass
+    with _FX_LOCK:
+        _FX_CACHE = (now, fx)
+    return fx
 
 # ---------------------------------------------------------------------------
 # yfinance interval → max lookback mapping (API constraints)
@@ -454,17 +480,9 @@ class DataLake:
                 else:
                     regime = "Neutral"
 
-                # Sentiment score & dominant news catalyst
+                # Sentiment score
                 sentiment_score = self._get_sentiment_score(ticker)
                 catalyst_label = "MARKET PULSE"
-                try:
-                    from src.data.market_intel import market_intel
-                    intel_rep = market_intel.get_asset_intelligence(ticker)
-                    catalyst_label = intel_rep.dominant_catalyst
-                    if sentiment_score == 0.0 and intel_rep.sentiment_score != 0.0:
-                        sentiment_score = intel_rep.sentiment_score
-                except Exception:
-                    pass
 
                 results.append({
                     "Ticker": ticker,
@@ -627,36 +645,18 @@ class DataLake:
         return df
 
     def _get_sentiment_score(self, ticker: str) -> float:
-        """
-        Return a single aggregated sentiment score for *ticker*.
-
-        Tries FinBERT first if configured; otherwise uses MarketIntelligenceEngine / VADER.
-        """
-        if self.sentiment_backend != "finbert":
-            try:
-                from src.data.market_intel import market_intel
-                rep = market_intel.get_asset_intelligence(ticker)
-                if rep.articles:
-                    return float(rep.sentiment_score)
-            except Exception:
-                pass
-
+        """Return a single aggregated VADER sentiment score for *ticker*."""
         headlines = self._scrape_headlines(ticker)
         if not headlines:
             logger.debug("No headlines found for %s", ticker)
             return 0.0
-
-        if self.sentiment_backend == "finbert":
-            return self._score_finbert(headlines)
         return self._score_vader(headlines)
 
     @staticmethod
     def _scrape_headlines(ticker: str, max_items: int = 20) -> List[str]:
         """
-        Pull recent news headlines for *ticker* via Finnhub (if key present),
-        yfinance, or MarketIntelligenceEngine Google News Financial RSS fallback.
-
-        Returns up to *max_items* headline strings.
+        Pull recent news headlines for *ticker* via Finnhub (if key present)
+        or direct yfinance news fallback.
         """
         headlines: List[str] = []
 
@@ -681,16 +681,7 @@ class DataLake:
         except Exception as exc:
             logger.debug("Finnhub headline fetch error for %s: %s", ticker, exc)
 
-        # 2. Fallback to MarketIntelligenceEngine (yfinance smart mapping + Google News RSS)
-        try:
-            from src.data.market_intel import market_intel
-            rep = market_intel.get_asset_intelligence(ticker)
-            if rep.articles:
-                return [a.title for a in rep.articles[:max_items]]
-        except Exception:
-            pass
-
-        # 3. Direct yfinance fallback
+        # 2. Direct yfinance fallback
         try:
             tkr = yf.Ticker(ticker)
             news = tkr.news
@@ -707,23 +698,13 @@ class DataLake:
             logger.warning("Headline scrape error for %s: %s", ticker, exc)
             return []
 
-    # ── FinBERT scoring ────────────────────────────────────────────────
+    # ── Sentiment scoring (VADER baseline) ─────────────────────────────
 
     def _score_finbert(self, headlines: List[str]) -> float:
-        """
-        Score headlines using GPU ProsusAI/finbert (with automatic VADER fallback
-        when running offline or without transformers cache).
-        """
+        """Compatibility shim routing directly to lightweight VADER scoring."""
         if not headlines:
             return 0.0
-        try:
-            from src.data.finbert_engine import finbert_engine
-            results = finbert_engine.score_texts(headlines)
-            scores = [r.net_score for r in results]
-            return float(np.clip(np.mean(scores), -1.0, 1.0)) if scores else 0.0
-        except Exception as exc:
-            logger.debug("FinBERT batch score fallback to VADER: %s", exc)
-            return self._score_vader(headlines)
+        return self._score_vader(headlines)
 
     def _score_finbert_legacy(self, headlines: List[str]) -> float:
         """

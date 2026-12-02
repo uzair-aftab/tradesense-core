@@ -21,11 +21,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from src.data.data_feed import DataLake
+from src.data.data_feed import DataLake, get_usd_cad_fx
 from src.data.database import DatabaseManager, db_manager
-from src.data.market_intel import market_intel
 from src.data.profiles import profile_manager
 from src.data.ws_catalog import WealthsimpleAsset, WealthsimpleCatalog, WealthsimpleFeeSchedule
+from src.models.execution_adapter import PaperExecutionAdapter
 from src.models.model_zoo import ModelZooEngine, build_ml_feature_matrix
 from src.models.profit_engine import MarketHoursGuard, PositionRiskSizer, TrailingStopRatchet
 from src.models.regime import MarketRegime, RegimeClassifier
@@ -97,14 +97,11 @@ class VirtualBotEngine:
 
     def __init__(self, db: Optional[DatabaseManager] = None):
         self.db = db or db_manager
+        self.execution_adapter = PaperExecutionAdapter(self)
 
     @staticmethod
     def _live_fx() -> float:
-        try:
-            snap = market_intel.get_macro_pulse(force_refresh=False)
-            return float(getattr(snap, "usd_cad", 1.39) or 1.39)
-        except Exception:
-            return 1.39
+        return get_usd_cad_fx(default=1.39)
 
     @classmethod
     def get_activity_log(cls, limit: int = 20, user_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -242,7 +239,7 @@ class VirtualBotEngine:
         manual_exit_price: Optional[float] = None,
         fx_usd_cad: float = 1.39,
     ) -> Dict[str, Any]:
-        """Closes a virtual paper position mark-to-market and records outcome."""
+        """Closes a virtual paper position strictly in USD and records outcome."""
         positions = self.db.get_virtual_positions(user_id)
         pos = next((p for p in positions if p["ticker"] == ticker), None)
         if not pos:
@@ -250,35 +247,40 @@ class VirtualBotEngine:
 
         asset = WealthsimpleCatalog.resolve_asset(ticker)
         acct = self.db.get_or_create_virtual_account(user_id)
-        cash_cad = float(acct["virtual_cash_cad"])
-        ws_tier = acct.get("ws_tier", "Core")
-        usd_account = bool(acct.get("usd_account_active", 0))
+        cash_usd = float(acct["virtual_cash_cad"])
 
         entry_price = float(pos["entry_price"])
         qty = float(pos["quantity"])
         p50 = float(pos["predicted_p50"])
-        entry_fee_cad = float(pos.get("entry_fee_cad", 0.0))
+        entry_fee_usd = float(pos.get("entry_fee_cad", 0.0))
 
         if manual_exit_price is not None and manual_exit_price > 0:
             exit_price = float(manual_exit_price)
         else:
             df = DataLake().pipeline(ticker, timeframe="1h", lookback="5d", include_sentiment=False, normalise=False)
-            exit_price = float(df["Close"].iloc[-1]) if df is not None and len(df) else float(pos["current_price"])
+            if df is not None and len(df):
+                raw_px = float(df["Close"].iloc[-1])
+                if asset.currency == "CAD" and fx_usd_cad > 0:
+                    raw_px /= float(fx_usd_cad)
+                exit_price = raw_px
+            else:
+                exit_price = float(pos["current_price"])
 
-        fee_est = WealthsimpleFeeSchedule.calculate_fee(asset, qty * exit_price, ws_tier, usd_account)
-        val_cad = (qty * exit_price) * (fx_usd_cad if asset.currency == "USD" else 1.0)
-        exit_fee_cad = val_cad * (fee_est.one_way_fee_pct + fee_est.one_way_slippage_pct) / 100.0
-        total_fees_cad = entry_fee_cad + exit_fee_cad
+        one_way_pct = 0.13 if asset.category == "CRYPTO" else 0.04
+        val_usd = qty * exit_price
+        exit_fee_usd = val_usd * (one_way_pct / 100.0)
+        total_fees_usd = entry_fee_usd + exit_fee_usd
 
-        entry_val_cad = (qty * entry_price) * (fx_usd_cad if asset.currency == "USD" else 1.0)
-        gross_pnl_cad = val_cad - entry_val_cad
-        net_pnl_cad = gross_pnl_cad - total_fees_cad
-        net_pnl_pct = (net_pnl_cad / max(entry_val_cad, 1e-4)) * 100.0
+        entry_val_usd = qty * entry_price
+        gross_pnl_usd = val_usd - entry_val_usd
+        net_pnl_usd = gross_pnl_usd - total_fees_usd
+        net_pnl_pct = (net_pnl_usd / max(entry_val_usd, 1e-4)) * 100.0
 
-        pred_hit = 1 if ((exit_price > entry_price and p50 > entry_price) or (exit_price < entry_price and p50 < entry_price)) else 0
+        pred_hit = 1 if (net_pnl_usd > 0) else 0
+        stage_reached = str(pos.get("trailing_stage") or "INITIAL")
 
-        # Credit net proceeds to virtual account
-        new_cash = cash_cad + val_cad - exit_fee_cad
+        # Credit net USD proceeds to virtual account
+        new_cash = round(cash_usd + val_usd - exit_fee_usd, 2)
         self.db.update_virtual_account(user_id, virtual_cash_cad=new_cash)
 
         # Log into completed trades
@@ -287,32 +289,36 @@ class VirtualBotEngine:
             "ticker": ticker,
             "ws_symbol": pos["ws_symbol"],
             "mode": "LIVE_VIRTUAL",
-            "entry_price": entry_price,
-            "exit_price": exit_price,
-            "predicted_p50": p50,
+            "entry_price": round(entry_price, 4),
+            "exit_price": round(exit_price, 4),
+            "predicted_p50": round(p50, 4),
             "quantity": qty,
-            "gross_pnl_cad": gross_pnl_cad,
-            "ws_fees_cad": total_fees_cad,
-            "net_pnl_cad": net_pnl_cad,
-            "net_pnl_pct": net_pnl_pct,
+            "gross_pnl_cad": round(gross_pnl_usd, 2),
+            "ws_fees_cad": round(total_fees_usd, 2),
+            "net_pnl_cad": round(net_pnl_usd, 2),
+            "net_pnl_pct": round(net_pnl_pct, 2),
             "prediction_hit": pred_hit,
             "exit_reason": exit_reason,
             "opened_at": pos.get("opened_at", ""),
+            "side": "BUY",
+            "trailing_stage": stage_reached,
         })
 
         self.db.delete_virtual_position(user_id, ticker)
 
-        msg = f"Closed {ticker} @ ${exit_price:,.2f} ({exit_reason}) -> Net PnL: ${net_pnl_cad:+,.2f} USD ({net_pnl_pct:+.2f}%)"
+        msg = f"Closed {ticker} @ ${exit_price:,.2f} ({exit_reason}) -> Net PnL: ${net_pnl_usd:+,.2f} USD ({net_pnl_pct:+.2f}%)"
         self.log_event(user_id, "PAPER_CLOSE", msg)
         logger.info("[%s] %s", user_id, msg)
 
         return {
             "status": "SUCCESS",
             "message": msg,
-            "exit_price": exit_price,
-            "net_pnl_cad": round(net_pnl_cad, 2),
+            "exit_price": round(exit_price, 4),
+            "net_pnl_usd": round(net_pnl_usd, 2),
+            "net_pnl_cad": round(net_pnl_usd, 2),
             "net_pnl_pct": round(net_pnl_pct, 2),
-            "fees_cad": round(total_fees_cad, 2),
+            "fees_usd": round(total_fees_usd, 2),
+            "fees_cad": round(total_fees_usd, 2),
         }
 
     def execute_partial_tp1_exit(
@@ -884,6 +890,9 @@ class VirtualBotEngine:
                     logger.debug("Error updating position %s for %s: %s", ticker, user_id, exc)
 
             # 2. Auto-enter top BUY signals across the 26-symbol universe (up to 6 open slots)
+            acct_trail_mode = str(acct.get("trailing_mode") or "SINGLE_LOT_TRAIL").upper().strip()
+            if acct_trail_mode not in ("SINGLE_LOT_TRAIL", "HYBRID_SCALE_OUT"):
+                acct_trail_mode = "SINGLE_LOT_TRAIL"
             open_after = self.db.get_virtual_positions(user_id)
             held_set = {p["ticker"].upper() for p in open_after}
             if len(open_after) < 6 and scanned_signals:
@@ -895,7 +904,7 @@ class VirtualBotEngine:
                         continue
                     if sig["symbol"].upper() in held_set:
                         continue
-                    res_buy = self.execute_paper_signal(user_id=user_id, signal=sig, trailing_mode="SINGLE_LOT_TRAIL")
+                    res_buy = self.execute_paper_signal(user_id=user_id, signal=sig, trailing_mode=acct_trail_mode)
                     if res_buy.get("status") == "SUCCESS":
                         auto_buys += 1
                         entries_this_cycle += 1
@@ -920,6 +929,48 @@ class VirtualBotEngine:
             f"Cycle #{cyc_num}: marked {marked_positions}, TP1 partials {partial_tp1_count}, closed {closed_count}, new BUY entries {auto_buys}.",
         )
         return summary
+
+    def get_portfolio_metrics(self, user_id: str) -> Dict[str, Any]:
+        """Compute clean pure-USD portfolio KPI metrics for the given user profile."""
+        acct = self.db.get_or_create_virtual_account(user_id)
+        open_pos = self.db.get_virtual_positions(user_id)
+        closed = self.db.get_virtual_trades(user_id, limit=500)
+
+        starting_usd = float(acct.get("starting_virtual_cad", 10000.0))
+        cash_usd = float(acct.get("virtual_cash_cad", 10000.0))
+        pos_val_usd = sum(float(p["quantity"]) * float(p["current_price"]) for p in open_pos)
+        unrealized_usd = sum((float(p["current_price"]) - float(p["entry_price"])) * float(p["quantity"]) for p in open_pos)
+        equity_usd = cash_usd + pos_val_usd
+        return_pct = ((equity_usd - starting_usd) / max(starting_usd, 1.0)) * 100.0
+
+        realized_usd = sum(float(t.get("net_pnl_cad", 0.0)) for t in closed)
+        fees_usd = sum(float(t.get("ws_fees_cad", 0.0)) for t in closed)
+        wins = sum(1 for t in closed if float(t.get("net_pnl_cad", 0.0)) > 0)
+        trades_cnt = len(closed)
+        win_rate = (wins / trades_cnt * 100.0) if trades_cnt > 0 else 0.0
+        gains = sum(float(t.get("net_pnl_cad", 0.0)) for t in closed if float(t.get("net_pnl_cad", 0.0)) > 0)
+        losses = abs(sum(float(t.get("net_pnl_cad", 0.0)) for t in closed if float(t.get("net_pnl_cad", 0.0)) < 0))
+        pf = round(gains / max(losses, 1e-4), 2) if losses > 0 else (round(gains, 2) if gains > 0 else 1.0)
+
+        return {
+            "user_id": user_id,
+            "starting_usd": round(starting_usd, 2),
+            "cash_usd": round(cash_usd, 2),
+            "positions_value_usd": round(pos_val_usd, 2),
+            "equity_usd": round(equity_usd, 2),
+            "return_pct": round(return_pct, 2),
+            "unrealized_pnl_usd": round(unrealized_usd, 2),
+            "realized_pnl_usd": round(realized_usd, 2),
+            "total_fees_usd": round(fees_usd, 2),
+            "win_rate_pct": round(win_rate, 1),
+            "profit_factor": pf,
+            "trades_count": trades_cnt,
+            "open_count": len(open_pos),
+            "max_positions": 6,
+            "is_armed": bool(acct.get("is_armed", 1)),
+            "trailing_mode": str(acct.get("trailing_mode") or "SINGLE_LOT_TRAIL"),
+            "execution_adapter": self.execution_adapter.get_status(),
+        }
 
 
 # Global singleton instance

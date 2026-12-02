@@ -31,7 +31,7 @@ from src.models.model_zoo import (
     build_ml_feature_matrix,
     create_model,
 )
-from src.models.profit_engine import PositionRiskSizer, AlphaScanner
+from src.models.profit_engine import PositionRiskSizer
 from src.web.auth_cookie import SESSION_COOKIE_NAME, create_session_token
 from src.web.server import app
 
@@ -147,7 +147,7 @@ def test_position_risk_sizer():
 # 5. REST API & Cookie Auth Tests
 # ---------------------------------------------------------------------------
 def test_fastapi_rest_suite():
-    """Verify all FastAPI routes: auth, workspace, catalog, preferences, and virtual trading."""
+    """Verify core v10 FastAPI routes: auth, signals feed, chart, simulation portfolio, backtest."""
     client = TestClient(app)
 
     # 1. Probe favicon (CORS allowed for GitHub Pages gateway)
@@ -171,37 +171,28 @@ def test_fastapi_rest_suite():
     res_root = client.get("/", cookies={SESSION_COOKIE_NAME: token})
     assert res_root.status_code == 200
     assert "TradeSense" in res_root.text
+    assert "Signals &amp; Chart" in res_root.text
 
-    # 5. Catalog
-    res_cat = client.get("/api/catalog", cookies={SESSION_COOKIE_NAME: token})
-    assert res_cat.status_code == 200
-    cat_data = res_cat.json()
-    assert len(cat_data["assets"]) >= 5
+    # 5. Signal chart & bracket for NVDA
+    res_chart = client.get("/api/signals/NVDA/chart?timeframe=1d", cookies={SESSION_COOKIE_NAME: token})
+    assert res_chart.status_code == 200
+    chart_data = res_chart.json()
+    assert "bars" in chart_data
+    assert "trade_signal" in chart_data
+    assert chart_data["symbol"] == "NVDA"
 
-    # 6. Preferences update (ensure all 6 fields save without crash)
-    pref_payload = {
-        "active_symbol": "SHOP.TO",
-        "active_timeframe": "1h",
-        "active_horizon": "15d",
-        "active_model": "xgboost",
-        "virtual_balance": 10000.0,
-        "use_proxy_route": True,
-    }
-    res_pref = client.post("/api/preferences", json=pref_payload, cookies={SESSION_COOKIE_NAME: token})
-    assert res_pref.status_code == 200
-
-    # 7. Workspace data feed
-    res_ws = client.get("/api/workspace?symbol=SHOP.TO&tf=1h&lookback=30d", cookies={SESSION_COOKIE_NAME: token})
-    assert res_ws.status_code == 200
-    ws_data = res_ws.json()
-    assert "bars" in ws_data
-    assert "consensus" in ws_data
-    assert ws_data["symbol"] == "SHOP.TO"
-
-    # 8. Portfolios overview
-    res_ports = client.get("/api/portfolios", cookies={SESSION_COOKIE_NAME: token})
+    # 6. Simulation portfolio overview (only real profiles)
+    res_ports = client.get("/api/simulation/portfolio", cookies={SESSION_COOKIE_NAME: token})
     assert res_ports.status_code == 200
     port_data = res_ports.json()
     profile_ids = [entry["profile_id"] for entry in port_data["leaderboard"]]
     assert "uzair" in profile_ids
     assert "waleed" in profile_ids
+    assert "test_v5_user" not in profile_ids
+
+    # 7. Verified 1-year backtest baseline summary
+    res_bt = client.get("/api/backtest/summary", cookies={SESSION_COOKIE_NAME: token})
+    assert res_bt.status_code == 200
+    bt_data = res_bt.json()
+    assert bt_data["portfolios"]["SINGLE_LOT_TRAIL"]["total_return_pct"] == pytest.approx(21.57, abs=0.1)
+    assert len(bt_data["symbols"]) == 26

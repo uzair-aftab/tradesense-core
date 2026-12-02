@@ -1,6 +1,6 @@
 """
-TradeSense v7 — Quantitative Models, Profit Engine & Autonomous Virtual Bot
-===========================================================================
+TradeSense v10 — Quantitative Models, Signals, Trailing Risk & Paper Simulation
+===============================================================================
 """
 
 from src.models.model_zoo import (
@@ -11,11 +11,20 @@ from src.models.model_zoo import (
     ALL_MODEL_IDS,
     MODEL_PRESETS,
 )
-from src.models.prediction_engine import (
-    PredictionFeeSchedule,
-    EventProbabilityModel,
-    PredictionAlphaScanner,
+from src.models.profit_engine import (
+    TOP_WEALTHSIMPLE_BASKET,
+    MarketHoursGuard,
+    PositionRiskSizer,
+    TrailingStopRatchet,
 )
+from src.models.signal_engine import SwingSignalEngine, TradeSignal
+from src.models.execution_adapter import (
+    ExecutionAdapter,
+    ExecutionOrderResult,
+    PaperExecutionAdapter,
+    BrokerReadinessNote,
+)
+from src.models.virtual_bot import VirtualBotEngine, virtual_bot_engine
 
 __all__ = [
     "BaseQuantModel",
@@ -24,7 +33,16 @@ __all__ = [
     "create_model",
     "ALL_MODEL_IDS",
     "MODEL_PRESETS",
-    "PredictionFeeSchedule",
-    "EventProbabilityModel",
-    "PredictionAlphaScanner",
+    "TOP_WEALTHSIMPLE_BASKET",
+    "MarketHoursGuard",
+    "PositionRiskSizer",
+    "TrailingStopRatchet",
+    "SwingSignalEngine",
+    "TradeSignal",
+    "ExecutionAdapter",
+    "ExecutionOrderResult",
+    "PaperExecutionAdapter",
+    "BrokerReadinessNote",
+    "VirtualBotEngine",
+    "virtual_bot_engine",
 ]

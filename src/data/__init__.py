@@ -1,10 +1,11 @@
 """
-TradeSense v7 — Data Layer
-==========================
-Data ingestion, caching, Wealthsimple catalog & fee schedule, user profiles & database.
+TradeSense v10 — Core Data Layer
+================================
+Market OHLCV ingestion (1D / 4h / 1h / 15m), FX normalization, caching,
+curated 26-symbol catalog, user profiles, and SQLite WAL persistence.
 """
 
-from src.data.data_feed import DataLake
+from src.data.data_feed import DataLake, get_usd_cad_fx
 from src.data.cache import DataCache, cache
 from src.data.ws_catalog import (
     WealthsimpleCatalog,
@@ -15,13 +16,11 @@ from src.data.ws_catalog import (
 )
 from src.data.database import DatabaseManager, db_manager, get_database
 from src.data.profiles import ProfileManager, profile_manager, UserProfile
-from src.data.market_intel import MarketIntelligenceEngine, market_intel
-from src.data.finbert_engine import FinBERTEngine, FinBERTResult, finbert_engine
 from src.data.finnhub_client import FinnhubClient, finnhub_client
-from src.data.prediction_feed import KalshiPredictionFeed, PredictionMarket, prediction_feed
 
 __all__ = [
     "DataLake",
+    "get_usd_cad_fx",
     "DataCache",
     "cache",
     "WealthsimpleCatalog",
@@ -35,14 +34,6 @@ __all__ = [
     "ProfileManager",
     "profile_manager",
     "UserProfile",
-    "MarketIntelligenceEngine",
-    "market_intel",
-    "FinBERTEngine",
-    "FinBERTResult",
-    "finbert_engine",
     "FinnhubClient",
     "finnhub_client",
-    "KalshiPredictionFeed",
-    "PredictionMarket",
-    "prediction_feed",
 ]

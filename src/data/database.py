@@ -378,6 +378,10 @@ class DatabaseManager:
             for col_name, col_type in v9_trade_cols:
                 if col_name not in existing_trd:
                     conn.execute(f"ALTER TABLE virtual_bot_trades ADD COLUMN {col_name} {col_type};")
+
+            existing_acc = {r["name"] for r in conn.execute("PRAGMA table_info(virtual_bot_accounts)").fetchall()}
+            if "trailing_mode" not in existing_acc:
+                conn.execute("ALTER TABLE virtual_bot_accounts ADD COLUMN trailing_mode TEXT DEFAULT 'SINGLE_LOT_TRAIL';")
         logger.info("Database initialized successfully at %s", self.db_path)
 
     # ══════════════════════════════════════════════════════════════════════
@@ -812,12 +816,15 @@ class DatabaseManager:
                 (str(user_id),),
             ).fetchone()
             if row:
-                return dict(row)
+                d = dict(row)
+                if not d.get("trailing_mode"):
+                    d["trailing_mode"] = "SINGLE_LOT_TRAIL"
+                return d
 
             conn.execute(
                 """
-                INSERT INTO virtual_bot_accounts (user_id, starting_virtual_cad, virtual_cash_cad, is_armed, ws_tier, usd_account_active)
-                VALUES (?, ?, ?, 1, ?, ?)
+                INSERT INTO virtual_bot_accounts (user_id, starting_virtual_cad, virtual_cash_cad, is_armed, ws_tier, usd_account_active, trailing_mode)
+                VALUES (?, ?, ?, 1, ?, ?, 'SINGLE_LOT_TRAIL')
                 """,
                 (str(user_id), starting_cash, starting_cash, ws_tier, 1 if usd_account_active else 0),
             )
@@ -829,6 +836,7 @@ class DatabaseManager:
                 "ws_tier": ws_tier,
                 "usd_account_active": 1 if usd_account_active else 0,
                 "risk_per_trade": 0.02,
+                "trailing_mode": "SINGLE_LOT_TRAIL",
             }
 
     def update_virtual_account(
@@ -838,26 +846,34 @@ class DatabaseManager:
         is_armed: Optional[bool] = None,
         ws_tier: Optional[str] = None,
         usd_account_active: Optional[bool] = None,
+        trailing_mode: Optional[str] = None,
     ) -> None:
-        """Update virtual account balance, armed status, or fee tier."""
+        """Update virtual account balance, armed status, trailing mode, or fee tier."""
         curr = self.get_or_create_virtual_account(user_id)
         cash = virtual_cash_cad if virtual_cash_cad is not None else curr["virtual_cash_cad"]
         armed = (1 if is_armed else 0) if is_armed is not None else curr["is_armed"]
         tier = ws_tier if ws_tier is not None else curr["ws_tier"]
         usd_acc = (1 if usd_account_active else 0) if usd_account_active is not None else curr["usd_account_active"]
+        t_mode = trailing_mode if trailing_mode in ("SINGLE_LOT_TRAIL", "HYBRID_SCALE_OUT") else curr.get("trailing_mode", "SINGLE_LOT_TRAIL")
 
         with self.get_connection() as conn:
             conn.execute(
                 """
                 UPDATE virtual_bot_accounts
-                SET virtual_cash_cad = ?, is_armed = ?, ws_tier = ?, usd_account_active = ?, updated_at = CURRENT_TIMESTAMP
+                SET virtual_cash_cad = ?, is_armed = ?, ws_tier = ?, usd_account_active = ?, trailing_mode = ?, updated_at = CURRENT_TIMESTAMP
                 WHERE user_id = ?
                 """,
-                (cash, armed, tier, usd_acc, str(user_id)),
+                (cash, armed, tier, usd_acc, t_mode, str(user_id)),
             )
 
-    def reset_virtual_wallet(self, user_id: str, starting_cash: float = 10000.0) -> None:
-        """Reset virtual wallet to starting cash and wipe open positions."""
+    def reset_virtual_wallet(
+        self,
+        user_id: str,
+        starting_cash: float = 10000.0,
+        clear_history: bool = True,
+    ) -> None:
+        """Reset virtual wallet to starting cash and wipe open positions (and optional trade history)."""
+        self.get_or_create_virtual_account(user_id, starting_cash=starting_cash)
         with self.get_connection() as conn:
             conn.execute(
                 """
@@ -868,6 +884,10 @@ class DatabaseManager:
                 (starting_cash, starting_cash, str(user_id)),
             )
             conn.execute("DELETE FROM virtual_bot_positions WHERE user_id = ?", (str(user_id),))
+            if clear_history:
+                conn.execute("DELETE FROM virtual_bot_trades WHERE user_id = ?", (str(user_id),))
+
+    reset_virtual_portfolio = reset_virtual_wallet
 
     def get_virtual_positions(self, user_id: str) -> List[Dict[str, Any]]:
         """Retrieve all active open virtual positions."""
